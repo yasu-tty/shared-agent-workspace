@@ -9,7 +9,7 @@ project_doc_max_bytes = 65536
 
 [features]
 multi_agent = true
-hooks = false
+hooks = true
 memories = false
 
 # Example MCP server block (fill in or remove)

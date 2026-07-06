@@ -3,10 +3,21 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import json
 import shutil
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+from agent_lock_bundle import (
+    AGENT_ASSETS,
+    CODEX_FEATURE_CONFIG,
+    CONFIG_PATHS,
+    ensure_no_active_transaction,
+    reconcile_agent_lock_bundle,
+    recover_interrupted,
+    rollback_transaction,
+)
 
 
 EXCLUDE_FROM_SELF_INSTALL = {
@@ -20,7 +31,14 @@ NON_DISTRIBUTED_TEMPLATE_PATHS = {
 }
 
 PROJECT_OWNED_CREATE_ONLY_PATHS = {
+    ".agents/runtime/.gitignore",
     "docs/agent/PROJECT_CONTEXT.md",
+}
+
+MANAGED_AGENT_LOCK_PATHS = {
+    CODEX_FEATURE_CONFIG.as_posix(),
+    *(path.as_posix() for path in CONFIG_PATHS.values()),
+    *(path.as_posix() for paths in AGENT_ASSETS.values() for path in paths),
 }
 
 
@@ -238,6 +256,22 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Do not install this bootstrap skill into .agents/skills/bootstrap-agent-repo",
     )
+    parser.add_argument(
+        "--agent-lock-hooks",
+        choices=("both", "codex", "claude-code", "none"),
+        default="both",
+        help="Reconcile the managed agent-lock hook bundle (default: both)",
+    )
+    parser.add_argument(
+        "--recover-agent-lock-bundle",
+        action="store_true",
+        help="Roll back an interrupted prepared agent-lock bundle transaction and exit",
+    )
+    parser.add_argument(
+        "--rollback-agent-lock-transaction",
+        metavar="TRANSACTION_ID",
+        help="Selectively roll back a completed agent-lock bundle transaction and exit",
+    )
     return parser.parse_args()
 
 
@@ -247,6 +281,13 @@ def main() -> int:
     skill_dir = Path(__file__).resolve().parent.parent
     templates_dir = skill_dir / "assets" / "templates"
     target_dir = Path(args.target).expanduser().resolve()
+
+    if args.recover_agent_lock_bundle:
+        print(json.dumps(recover_interrupted(target_dir), indent=2, sort_keys=True))
+        return 0
+    if args.rollback_agent_lock_transaction:
+        print(json.dumps(rollback_transaction(target_dir, args.rollback_agent_lock_transaction), indent=2, sort_keys=True))
+        return 0
 
     if not templates_dir.is_dir():
         raise SystemExit(f"Templates directory not found: {templates_dir}")
@@ -275,12 +316,22 @@ def main() -> int:
     if not target_dir.exists() and args.dry_run:
         print(f"[DRY RUN] target will be created: {target_dir}")
 
+    bundle_agents = {
+        "both": ["codex", "claude-code"],
+        "codex": ["codex"],
+        "claude-code": ["claude-code"],
+        "none": [],
+    }[args.agent_lock_hooks]
+    if bundle_agents and not args.dry_run:
+        ensure_no_active_transaction(target_dir)
+    bundle_excludes = sorted(MANAGED_AGENT_LOCK_PATHS) if bundle_agents else []
+
     plans = build_plan(
         templates_dir,
         target_dir,
         force=args.force,
         includes=args.include,
-        excludes=args.exclude,
+        excludes=args.exclude + bundle_excludes,
     )
 
     self_target = (target_dir / ".agents" / "skills" / "bootstrap-agent-repo").resolve()
@@ -303,7 +354,20 @@ def main() -> int:
     mode = "DRY RUN" if args.dry_run else "APPLY"
     print_plan(plans, mode=mode, target_dir=target_dir, backup_root=backup_root)
     apply_plan(plans, dry_run=args.dry_run, backup_root=backup_root)
+    bundle_report = None
+    if bundle_agents:
+        bundle_report = reconcile_agent_lock_bundle(
+            target_dir,
+            templates_dir,
+            bundle_agents,
+            dry_run=args.dry_run,
+        )
+        print("agent_lock_bundle=" + json.dumps(bundle_report, sort_keys=True))
     print("done")
+    if bundle_report and bundle_report["overall"] == "error":
+        return 1
+    if bundle_report and bundle_report["overall"] in {"partial", "blocked"}:
+        return 2
     return 0
 
 

@@ -1,0 +1,38 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/scripts/hooks/agent_capture_session.py\" --agent codex",
+            "statusMessage": "Recording Codex session metadata"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/scripts/hooks/agent_lock_guard.py\" --agent codex",
+            "statusMessage": "Checking agent-lock claims"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/scripts/hooks/agent_claim_session.py\"",
+            "statusMessage": "Binding agent-lock claim to Codex session"
+          }
+        ]
+      }
+    ]
+  }
+}

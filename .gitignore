@@ -3,7 +3,10 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .agents/bootstrap-backups/
+.agents/runtime/locks/
+.agents/runtime/agent-sessions/
 .codex/hooks.json
+!.codex/hooks.json
 .codex/auth.json
 .codex/history.jsonl
 .codex/log/
@@ -11,6 +14,7 @@ __pycache__/
 .codex/sessions/
 .codex/session-*.jsonl
 .claude/settings.json
+!.claude/settings.json
 .claude/settings.local.json
 CLAUDE.local.md
 .claude.json

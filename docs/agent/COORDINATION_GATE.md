@@ -133,6 +133,56 @@ Locked files are files or paths that no agent may edit during the plan unless th
 
 File ownership claims must list the files each agent plans to touch. If a file is needed by both agents, do not proceed in parallel. Switch to `single-agent`, `sequential-handoff`, or ask the user for a decision.
 
+## Runtime path claims
+
+For fast local exclusion before editing a path, agents may use the advisory path claim CLI:
+
+```text
+scripts/agent-lock claim --path docs/agent/COORDINATION_GATE.md --actor codex --role implementer --session-id <opaque-session-label> --plan plans/example.md
+scripts/agent-lock release --path docs/agent/COORDINATION_GATE.md --token <token>
+scripts/agent-lock status --path docs/agent/COORDINATION_GATE.md
+scripts/agent-lock list
+scripts/agent-lock guard --path docs/agent/COORDINATION_GATE.md --actor codex --session-id <opaque-session-label>
+scripts/agent-lock diagnose --path docs/agent/COORDINATION_GATE.md
+```
+
+Path claims complement the PLAN; they do not replace Status, Work file activity, locked files, or handoff updates. Claim source, docs, test, or PLAN paths immediately before editing them. For PLAN updates, keep the claim short-lived: claim the PLAN path, reread it, update only the needed sections, then release.
+
+Session metadata is advisory display and triage context, not authentication or authorization. Use the PLAN routing fields and handoff checkpoint to decide who may implement or review. Recommended claim metadata:
+
+```text
+AGENT_LOCK_ACTOR=codex
+AGENT_LOCK_SESSION_ID=<opaque-session-label>
+AGENT_LOCK_ROLE=implementer|reviewer|validator|planner
+```
+
+`--session-id` defaults from `AGENT_LOCK_SESSION_ID`, then from `CLAUDE_CODE_SESSION_ID` when available inside Claude Code Bash tool subprocesses. `--role` defaults from `AGENT_LOCK_ROLE`. Explicit CLI options override environment defaults.
+
+Use separate opaque labels for separate sessions, for example:
+
+```text
+scripts/agent-lock claim --path scripts/example.py --actor codex --session-id codex-session-a --role implementer --plan plans/example.md
+scripts/agent-lock claim --path plans/example.md --actor codex --session-id codex-session-b --role reviewer --plan plans/example.md
+scripts/agent-lock claim --path .claude/settings.json.example --actor claude-code --session-id "$CLAUDE_CODE_SESSION_ID" --role implementer --plan plans/example.md
+```
+
+The managed hook bundle records minimized session-start metadata under `.agents/runtime/agent-sessions/<agent>/` using `scripts/hooks/agent_capture_session.py`. Claude Code appends `AGENT_LOCK_SESSION_ID` to `CLAUDE_ENV_FILE`; Codex uses `scripts/hooks/agent_claim_session.py` to inject the current hook session into safely parsed direct `agent-lock claim` commands. Capture records are diagnostic only and are never used to guess the current Codex identity.
+Capture records keep only schema version, agent, source, session ID, hook event, cwd, and recorded time. After creating the current record, best-effort pruning removes records older than 7 days and bounds each agent directory to the newest 100 records without deleting the current record.
+
+Managed hooks call `scripts/hooks/agent_lock_guard.py` before captured standard edit tool calls. This is an intercepted-tool hard block, not filesystem-wide mutual exclusion. The supported edit paths are Claude Code `PreToolUse` for `Edit|Write` and Codex `PreToolUse` for canonical `apply_patch` tool calls using `apply_patch` or `Edit|Write` matcher alias. Codex claim-session rewriting covers only safely parsed direct claim commands; complex commands require an explicit session ID or remain outside claimed coverage. Other shell writes and uncaptured paths remain outside this boundary.
+
+Start Claude Code with the repository root as its working directory. If Claude Code starts from a deeper directory such as `docs/`, it may not load the repository-root `.claude/settings.json`; in that case neither the SessionStart recorder nor the `PreToolUse(Edit|Write)` guard runs. `${CLAUDE_PROJECT_DIR}` anchors commands only after the settings file has been loaded and does not discover the repository-root settings. Treat deeper-directory startup as outside the current `agent-lock` enforcement boundary and do not claim protection without direct runtime evidence.
+
+`scripts/agent-lock guard` is read-only. It evaluates canonical repository-relative target paths against `.agents/runtime/locks/` and returns structured JSON with `decision`, `reason_code`, `resolution`, `targets`, and `findings`. In hard-block mode, active conflicts, stale candidates, suspicious / malformed locks, invalid targets, registry failures, and adapter-level parse failures must fail closed. `scripts/agent-lock diagnose` is the read-only recovery entrypoint for humans; it reports registry location, target evaluation, owner metadata, timestamps, stale / suspicious evidence, and parse / registry details when available.
+
+Codex patch target extraction belongs to the Codex hook bridge, not to the common guard. If a Codex `apply_patch` command cannot be parsed safely, the bridge must deny the whole tool call with `unparseable_patch` before invoking the common guard. Codex self-claim matching is parent `session_id` scoped in this first slice; same-parent subagent-to-subagent exclusion is not claimed.
+
+For Codex CLI, project-local hooks require the project `.codex/` layer and the exact hook definition hash to be trusted. Use `/hooks` to inspect hook sources, review / trust changed hooks, and confirm the guard bridge is enabled. For non-CLI Codex surfaces, use the available equivalent inspection mechanism plus allow / deny fixtures before claiming hard-block coverage.
+
+Claim paths are normalized to repository-relative paths after symlink resolution and repository-root containment checks. Paths outside the repository root are rejected before acquisition.
+
+The CLI stores local runtime claim metadata under `.agents/runtime/locks/`. Hook session records are stored under `.agents/runtime/agent-sessions/`. These directories are ignored and must not be treated as shared truth. Stale, missing-owner, malformed-owner, or otherwise suspicious claims should be reported for human or owner judgment; do not automatically delete another actor's claim without explicit approval.
+
 ## Handoff and conflict owner
 
 For `sequential-handoff`, the implementing agent must update the plan Status, Progress log, validation notes, and handoff checkpoint before review or validation starts.

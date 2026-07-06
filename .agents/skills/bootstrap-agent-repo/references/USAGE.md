@@ -15,6 +15,7 @@ python3 .agents/skills/bootstrap-agent-repo/scripts/bootstrap.py --target . --dr
 ```
 
 Dry-run has no filesystem side effects. It also reports whether files would be created, overwritten, preserved, skipped, or left unchanged.
+It additionally emits a machine-readable `agent_lock_bundle` report. The default selected agents are `codex` and `claude-code`.
 
 ## Reapply standards
 
@@ -35,7 +36,7 @@ python3 .agents/skills/bootstrap-agent-repo/scripts/bootstrap.py --target . --dr
 
 Review the dry-run output before applying. Confirm that the target root `README.md` is not listed for create or overwrite. After `--force --backup --yes`, compare `.agents/bootstrap-backups/<timestamp>/` with the overwritten files and confirm that `docs/agent/PROJECT_CONTEXT.md` remained preserved.
 
-`docs/agent/PROJECT_CONTEXT.md` is project-owned. Bootstrap creates it when missing, then reports it as `preserve` on later runs and never overwrites it, even with `--force`.
+`docs/agent/PROJECT_CONTEXT.md` and `.agents/runtime/.gitignore` are project-owned create-only files. Bootstrap creates them when missing, then reports them as `preserve` on later runs and never overwrites them, even with `--force`.
 
 The target root `README.md` is project-owned and is not distributed by bootstrap.
 
@@ -49,6 +50,7 @@ python3 .agents/skills/bootstrap-agent-repo/scripts/bootstrap.py --target . --ex
 ```
 
 Patterns are matched against repo-relative POSIX paths.
+The managed hook bundle is still reconciled by default. Add `--agent-lock-hooks none` for a strictly limited file-only operation.
 
 ## Inspect the template
 
@@ -68,13 +70,14 @@ Use this in review or CI when maintaining this template repo. It compares files 
 
 `FORBIDDEN_TEMPLATE README.md` means root `README.md` was added back to distributed templates. Remove `assets/templates/README.md`; bootstrap must not create or overwrite an adopting repository's root README.
 
-`docs/agent/PROJECT_CONTEXT.md` is a project-owned content-diff exception. The file must exist in both root and `assets/templates/`, but root content may diverge from the section-only template stub. `--check-root-sync` reports this as `PROJECT_OWNED_DIFF docs/agent/PROJECT_CONTEXT.md` and does not fail for that content difference. Missing files, symlinks, and directories still fail.
+`docs/agent/PROJECT_CONTEXT.md` and `.agents/runtime/.gitignore` are project-owned content-diff exceptions. These files must exist in both root and `assets/templates/`, but root content may diverge from the template copy. `--check-root-sync` reports this as `PROJECT_OWNED_DIFF <path>` and does not fail for those content differences. Missing files, symlinks, and directories still fail.
 
 ## What gets installed
 
 - `AGENT_RULES.md`
 - `AGENTS.md`
 - `CLAUDE.md`
+- `.agents/runtime/.gitignore`
 - `docs/agent/PROJECT_CONTEXT.md`
 - `.agents/PLANS.md`
 - `.agents/skills/bootstrap-agent-repo/`
@@ -83,9 +86,16 @@ Use this in review or CI when maintaining this template repo. It compares files 
 - `plans/template.md`
 - `docs/agent/*`
 - `.codex/config.toml`
+- `.codex/hooks.json`
 - `.codex/hooks.json.example`
+- `scripts/agent-lock`
+- `scripts/agent_lock.py`
+- `scripts/hooks/agent_lock_guard.py`
+- `scripts/hooks/agent_capture_session.py`
+- `scripts/hooks/agent_claim_session.py`
 - `.codex/agents/*`
 - `.claude/settings.json.example`
+- `.claude/settings.json`
 - `.claude/settings.local.json.example`
 - `.claude/rules/*`
 - `.claude/agents/*`
@@ -95,11 +105,46 @@ Use this in review or CI when maintaining this template repo. It compares files 
 
 ## Safety
 
-- Existing files are never overwritten unless `--force` is passed.
+- Ordinary template files are never overwritten unless `--force` is passed. The repo-owned managed hook bundle follows its own structural reconciliation rules.
 - The target root `README.md` is never created or overwritten by bootstrap.
-- Project-owned create-only files such as `docs/agent/PROJECT_CONTEXT.md` are never overwritten and are reported as `preserve`.
+- Project-owned create-only files such as `docs/agent/PROJECT_CONTEXT.md` and `.agents/runtime/.gitignore` are never overwritten and are reported as `preserve`.
+- Bootstrap does not create, append, merge, or overwrite the target root `.gitignore`; adopting repositories keep that policy file under their own control.
 - Identical files are reported as `identical` and are not rewritten.
 - Overwritten files can be backed up with `--backup` under a UTC timestamp with microsecond precision.
 - The script refuses writes outside the target path.
 - Symlinks in the template source tree are rejected instead of copied.
 - Local, dangerous, or user-home examples stay under `.example` files or `templates/nonshared/`.
+- `--force` never overrides managed-hook `manual_required` or `disabled_by_owner` outcomes.
+- Managed config and executable assets are changed in one recorded transaction. Unknown or adopter-modified managed assets are not overwritten automatically.
+- A second bundle transaction is rejected before normal bootstrap mutation while an active transaction manifest exists.
+
+## Managed agent-lock hook bundle
+
+Bootstrap reconciles active project-local Codex and Claude Code hook bundles by default. It never changes user-home config or trust records. Select one agent with `--agent-lock-hooks codex` or `--agent-lock-hooks claude-code`; use `--agent-lock-hooks none` to skip bundle handling.
+
+Per-agent results are `created`, `upgraded`, `merged`, `already_configured`, `disabled_by_owner`, `manual_required`, `not_selected`, or `error`. Ambiguous JSON, Codex inline hooks, explicit hook disable, competing Codex Bash rewrite hooks, and unknown managed assets are no-write outcomes for that agent.
+
+For Codex CLI, review `.codex/hooks.json` after bootstrap.
+The project `.codex/` layer and the exact hook definition hash must be trusted before non-managed hooks run.
+Use `/hooks` in Codex CLI to inspect hook sources and review / trust the guard bridge.
+Then verify an allow fixture and a deny fixture before treating the guard as active hard-block coverage.
+
+For Claude Code, inspect `.claude/settings.json` and verify that external managed policy permits project hooks. The guard targets `PreToolUse` for `Edit|Write`; Bash and other uncaptured write paths remain outside the hard-block boundary.
+
+Start Claude Code with the repository root as its working directory. Starting from a deeper directory such as `docs/` may prevent the repository-root `.claude/settings.json` from loading, so the SessionStart recorder and edit guard may not run. `${CLAUDE_PROJECT_DIR}` does not correct missing settings discovery. This release treats deeper-directory startup as outside the managed `agent-lock` protection boundary; user-home hooks and dedicated launch tooling require a separate approved plan.
+
+Interrupted or completed transactions can be rolled back without replacing unrelated config entries:
+
+```bash
+python3 .agents/skills/bootstrap-agent-repo/scripts/bootstrap.py --target . --recover-agent-lock-bundle
+python3 .agents/skills/bootstrap-agent-repo/scripts/bootstrap.py --target . --rollback-agent-lock-transaction <transaction-id>
+```
+
+If a guard blocks with stale, malformed, registry-unavailable, invalid target, or unparseable patch details, use:
+
+```bash
+scripts/agent-lock diagnose --path <target-path> --pretty
+scripts/agent-lock list --pretty
+```
+
+Do not have an agent delete runtime lock records on its own. A human maintainer should inspect owner, path, timestamp, parse error, registry location, and stale / malformed evidence before approving any manual repair.

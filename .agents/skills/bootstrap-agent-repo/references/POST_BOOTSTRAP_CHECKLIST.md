@@ -9,10 +9,17 @@
 - [ ] parallel coding 前に `docs/agent/HANDOFF_PROTOCOL.md` の start/progress/completion/conflict protocol を確認した
 - [ ] `docs/agent/TESTING_POLICY.md` をテスト戦略に合わせた
 - [ ] `.codex/config.toml` を approval / sandbox / model 方針に合わせた
-- [ ] `.codex/hooks.json.example` を有効化する場合は内容を確認してから `.codex/hooks.json` にコピーした
-- [ ] `.claude/settings.json.example` から必要な設定だけを `.claude/settings.json` に反映した
+- [ ] bootstrap の `agent_lock_bundle` reportでCodexが `created`, `upgraded`, `merged`, `already_configured` のいずれか、または意図した `disabled_by_owner` / `manual_required` であることを確認した
+- [ ] Codex のproject `.codex/` layer とexact hook definition hashをtrustし、Codex CLIでは`/hooks`でSessionStart、edit guard、claim-session bridgeが有効であることを確認した
+- [ ] Codex の `agent-lock` guard hook を hard block とみなす前に、claim-free fixture が allow され、claim-conflict fixture が deny されて対象 file が未変更であることを確認した
+- [ ] bootstrap の `agent_lock_bundle` reportでClaude Codeが意図したreconcile結果であり、managed policyがproject hooksをblockしていないことを確認した
+- [ ] Claude Code はリポジトリ直下から起動し、`docs/` などリポジトリ直下より深いディレクトリから起動した場合はrootの`.claude/settings.json`が読み込まれず、SessionStartと編集前確認が動作しない可能性があることを運用者へ明示した
+- [ ] Claude Code の `SessionStart` capture / environment exportと`PreToolUse(Edit|Write)` guardが意図したprojectで動作し、same-session allowとclaim-conflict denyを確認した
 - [ ] `.claude/settings.local.json.example` は個人設定として扱い、共有しない方針を確認した
 - [ ] `.mcp.json.example` を必要な範囲だけ `.mcp.json` に反映した
+- [ ] `.agents/runtime/.gitignore` が存在し、agent の実行時データを共有対象にしないことを確認した
+- [ ] repo 直下の `.gitignore` が `.env`, `.mcp.json`, agent runtime、資格情報、履歴、鍵ファイル、`secrets/**` など共有すべきでないファイルを無視し、共有するmanaged hook設定に秘密情報がないことを確認した
+- [ ] ignore ルールは基本的な事故防止であり、秘密情報の検出や外部の秘密情報管理の代わりではないことを確認した
 - [ ] `templates/nonshared/` から採用するものを選び、共有 repo に直接入れないものを確認した
 - [ ] 不要な adapter や skill を削除または簡略化した
 - [ ] 最初の案件 plan を `plans/` に作成した
