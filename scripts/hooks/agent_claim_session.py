@@ -12,6 +12,7 @@ from typing import Any
 
 
 SHELL_OPERATORS = {"|", "||", "&&", ";", ">", ">>", "<", "<<", "&", "(" , ")"}
+VCS_MARKERS = (".git", ".hg", ".sl")
 
 
 def load_input() -> dict[str, Any]:
@@ -60,9 +61,14 @@ def tokenize(command: str) -> tuple[list[str], bool, str | None]:
 
 
 def repo_root_from_cwd(cwd: str) -> Path | None:
+    # A root marker alone is not enough: pair it with the managed CLI this
+    # bridge rewrites, so unrelated parent directories are never selected.
     current = Path(cwd).expanduser().resolve()
     for candidate in (current, *current.parents):
-        if (candidate / ".git").exists():
+        has_marker = (candidate / "AGENT_RULES.md").is_file() or any(
+            (candidate / marker).exists() for marker in VCS_MARKERS
+        )
+        if has_marker and (candidate / "scripts" / "agent-lock").is_file():
             return candidate
     return None
 

@@ -16,16 +16,16 @@ from typing import Any
 
 
 SCRIPT_PATH = Path(__file__).resolve()
+VCS_MARKERS = (".git", ".hg", ".sl")
 
 
 def find_repo_root(start: Path) -> Path:
-    fallback = None
+    # The nearest marker wins so a managed non-Git repo nested inside an
+    # unrelated VCS worktree records under its own root, not the outer one.
     for path in (start, *start.parents):
-        if (path / ".git").exists():
+        if (path / "AGENT_RULES.md").is_file() or any((path / marker).exists() for marker in VCS_MARKERS):
             return path
-        if fallback is None and (path / "AGENT_RULES.md").is_file():
-            fallback = path
-    return fallback or SCRIPT_PATH.parents[2]
+    return SCRIPT_PATH.parents[2]
 
 
 REPO_ROOT = find_repo_root(SCRIPT_PATH.parent)

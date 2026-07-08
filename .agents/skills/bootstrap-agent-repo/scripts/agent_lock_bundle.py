@@ -17,7 +17,7 @@ from typing import Any
 
 
 BUNDLE_ID = "agent-lock"
-BUNDLE_VERSION = 1
+BUNDLE_VERSION = 2
 REPORT_VERSION = 1
 AGENTS = ("codex", "claude-code")
 CONFIG_PATHS = {
@@ -35,11 +35,20 @@ AGENT_ASSETS = {
     "codex": (*COMMON_ASSETS, Path("scripts/hooks/agent_claim_session.py")),
     "claude-code": COMMON_ASSETS,
 }
-V0_HASHES = {
-    "scripts/agent-lock": "fd2109a666d8a973abc3c56a99506b514aab58ac2c5fbb6fd6259a62a3fc410f",
-    "scripts/agent_lock.py": "566ee552fe186e889dd3690826eee13c96b04d6330a4eaf5529e883da892d37d",
-    "scripts/hooks/agent_capture_session.py": "80ead8cd5560021d1a2d32c96f2599aa232e5d2e0ce7bb327b2e0013ec79ca95",
-    "scripts/hooks/agent_lock_guard.py": "aa574c394c464ebf6250e4d9b963b52ac5af9d35271df38204b2afe2761720c2",
+# Known content hashes of managed assets from earlier bundle generations.
+# An observed asset matching any generation here is upgraded in place;
+# anything else is treated as adopter-modified and becomes manual_required.
+PREDECESSOR_ASSET_HASHES: dict[int, dict[str, str]] = {
+    0: {
+        "scripts/agent-lock": "fd2109a666d8a973abc3c56a99506b514aab58ac2c5fbb6fd6259a62a3fc410f",
+        "scripts/agent_lock.py": "566ee552fe186e889dd3690826eee13c96b04d6330a4eaf5529e883da892d37d",
+        "scripts/hooks/agent_capture_session.py": "80ead8cd5560021d1a2d32c96f2599aa232e5d2e0ce7bb327b2e0013ec79ca95",
+        "scripts/hooks/agent_lock_guard.py": "aa574c394c464ebf6250e4d9b963b52ac5af9d35271df38204b2afe2761720c2",
+    },
+    1: {
+        "scripts/hooks/agent_capture_session.py": "8edc7198ea203c38dad95ccdef0591058799dd5378783227fb74b98b60e39082",
+        "scripts/hooks/agent_claim_session.py": "71d6a17855f50abf49c9162d17acff3c419142f5106181a5674686f48466dbda",
+    },
 }
 MANAGED_SCRIPT_NAMES = (
     "agent_capture_session.py",
@@ -91,6 +100,49 @@ V0_GROUPS: dict[str, dict[str, list[dict[str, Any]]]] = {
             }
         ],
     },
+}
+V1_CODEX_GROUPS: dict[str, list[dict[str, Any]]] = {
+    "SessionStart": [
+        {
+            "matcher": "startup|resume|clear|compact",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": 'python3 "$(git rev-parse --show-toplevel)/scripts/hooks/agent_capture_session.py" --agent codex',
+                    "statusMessage": "Recording Codex session metadata",
+                }
+            ],
+        }
+    ],
+    "PreToolUse": [
+        {
+            "matcher": "Edit|Write",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": 'python3 "$(git rev-parse --show-toplevel)/scripts/hooks/agent_lock_guard.py" --agent codex',
+                    "statusMessage": "Checking agent-lock claims",
+                }
+            ],
+        },
+        {
+            "matcher": "Bash",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": 'python3 "$(git rev-parse --show-toplevel)/scripts/hooks/agent_claim_session.py"',
+                    "statusMessage": "Binding agent-lock claim to Codex session",
+                }
+            ],
+        },
+    ],
+}
+# Managed hook-group shapes from earlier bundle generations, recognized for
+# in-place upgrade. Claude v1 groups equal the current desired config, so the
+# desired-config comparison already covers them.
+PREDECESSOR_GROUPS: dict[str, dict[int, dict[str, list[dict[str, Any]]]]] = {
+    "codex": {0: V0_GROUPS["codex"], 1: V1_CODEX_GROUPS},
+    "claude-code": {0: V0_GROUPS["claude-code"]},
 }
 
 
@@ -184,16 +236,24 @@ def codex_owner_state(target_root: Path) -> tuple[str | None, str | None]:
 
 
 def has_competing_codex_bash(config: dict[str, Any], desired: dict[str, list[dict[str, Any]]]) -> bool:
-    desired_fingerprints = {group_fingerprint(group) for group in desired.get("PreToolUse", []) if group.get("matcher") == "Bash"}
+    # Bash groups from known predecessor generations are upgrade targets,
+    # not competing rewriters, so they must not trigger manual_required.
+    known_fingerprints = {group_fingerprint(group) for group in desired.get("PreToolUse", []) if group.get("matcher") == "Bash"}
+    for generation_groups in PREDECESSOR_GROUPS["codex"].values():
+        known_fingerprints |= {
+            group_fingerprint(group)
+            for group in generation_groups.get("PreToolUse", [])
+            if group.get("matcher") == "Bash"
+        }
     for group in config.get("hooks", {}).get("PreToolUse", []):
         if group.get("matcher") != "Bash":
             continue
-        if group_fingerprint(group) not in desired_fingerprints:
+        if group_fingerprint(group) not in known_fingerprints:
             return True
     return False
 
 
-def merge_config(agent: str, current_data: bytes | None, desired_data: bytes) -> tuple[str, bytes | None, list[dict[str, Any]], str | None]:
+def merge_config(agent: str, current_data: bytes | None, desired_data: bytes) -> tuple[str, bytes | None, list[dict[str, Any]], str | None, int | None]:
     desired_config = load_json_bytes(desired_data, CONFIG_PATHS[agent].as_posix())
     desired_groups = desired_config["hooks"]
     if current_data is None:
@@ -201,22 +261,32 @@ def merge_config(agent: str, current_data: bytes | None, desired_data: bytes) ->
             {"event": event, "old": [], "new": groups}
             for event, groups in desired_groups.items()
         ]
-        return "created", desired_data, operations, None
+        return "created", desired_data, operations, None, None
 
     try:
         current = load_json_bytes(current_data, CONFIG_PATHS[agent].as_posix())
     except ValueError as exc:
-        return "manual_required", None, [], str(exc)
+        return "manual_required", None, [], str(exc), None
     if agent == "claude-code" and current.get("disableAllHooks") is True:
-        return "disabled_by_owner", None, [], "disableAllHooks is explicitly true"
+        return "disabled_by_owner", None, [], "disableAllHooks is explicitly true", None
     if agent == "codex" and has_competing_codex_bash(current, desired_groups):
-        return "manual_required", None, [], "existing project-local PreToolUse(Bash) hook may rewrite updatedInput"
+        return "manual_required", None, [], "existing project-local PreToolUse(Bash) hook may rewrite updatedInput", None
 
     current_managed = managed_groups(current)
     if same_groups(current_managed, desired_groups):
-        return "already_configured", None, [], None
-    if current_managed and not same_groups(current_managed, V0_GROUPS[agent]):
-        return "manual_required", None, [], "unknown or partial agent-lock hook configuration"
+        return "already_configured", None, [], None, None
+    matched_generation = None
+    if current_managed:
+        matched_generation = next(
+            (
+                generation
+                for generation, groups in sorted(PREDECESSOR_GROUPS[agent].items(), reverse=True)
+                if same_groups(current_managed, groups)
+            ),
+            None,
+        )
+        if matched_generation is None:
+            return "manual_required", None, [], "unknown or partial agent-lock hook configuration", None
 
     result = "upgraded" if current_managed else "merged"
     hooks = current.setdefault("hooks", {})
@@ -228,7 +298,7 @@ def merge_config(agent: str, current_data: bytes | None, desired_data: bytes) ->
         new = desired_groups.get(event, [])
         hooks[event] = [*remaining, *new]
         operations.append({"event": event, "old": old, "new": new})
-    return result, json_bytes(current), operations, None
+    return result, json_bytes(current), operations, None, matched_generation
 
 
 def file_mode(path: Path, fallback: int = 0o644) -> int:
@@ -565,7 +635,7 @@ def reconcile_agent_lock_bundle(
         current_data = current_config.read_bytes() if current_config.exists() else None
         desired_config_data = source_config.read_bytes()
         desired_groups = load_json_bytes(desired_config_data, config_path.as_posix())["hooks"]
-        config_state, merged_data, operations, config_reason = merge_config(agent, current_data, desired_config_data)
+        config_state, merged_data, operations, config_reason, config_generation = merge_config(agent, current_data, desired_config_data)
         if config_state in {"manual_required", "disabled_by_owner"}:
             results[agent].update(reconcile=config_state, reason=config_reason)
             continue
@@ -586,6 +656,7 @@ def reconcile_agent_lock_bundle(
         asset_state = "compatible"
         asset_upgraded = False
         asset_created = False
+        asset_generation: int | None = None
         for asset in AGENT_ASSETS[agent]:
             source = templates_root / asset
             target = target_root / asset
@@ -609,9 +680,16 @@ def reconcile_agent_lock_bundle(
             observed = target.read_bytes()
             if sha256(observed) == desired_hash:
                 continue
-            if sha256(observed) == V0_HASHES.get(asset.as_posix()):
+            observed_generations = [
+                generation
+                for generation, hashes in PREDECESSOR_ASSET_HASHES.items()
+                if hashes.get(asset.as_posix()) == sha256(observed)
+            ]
+            if observed_generations:
                 candidate[asset.as_posix()] = PlannedChange(asset.as_posix(), desired, file_mode(source), "asset", [])
                 asset_upgraded = True
+                oldest = min(observed_generations)
+                asset_generation = oldest if asset_generation is None else min(asset_generation, oldest)
                 continue
             config_state = "manual_required"
             config_reason = f"unknown or adopter-modified managed asset: {asset}"
@@ -632,11 +710,13 @@ def reconcile_agent_lock_bundle(
             if config_state == "manual_required":
                 results[agent].update(reconcile=config_state, reason="configured bundle has an incomplete asset set")
                 continue
+        observed_generations = [generation for generation in (config_generation, asset_generation) if generation is not None]
+        version_before = min(observed_generations) if observed_generations else None
         results[agent].update(
             reconcile=config_state,
             configured=config_state == "already_configured",
-            bundle_version_before=0 if config_state == "upgraded" else (1 if config_state == "already_configured" else None),
-            bundle_version_after=1,
+            bundle_version_before=version_before if config_state == "upgraded" else (BUNDLE_VERSION if config_state == "already_configured" else None),
+            bundle_version_after=BUNDLE_VERSION,
             configured_components=["session_capture", "edit_guard", "claim_session_bridge" if agent == "codex" else "claim_session_environment"],
             asset_compatibility="compatible",
         )

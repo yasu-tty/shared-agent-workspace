@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/scripts/hooks/agent_capture_session.py\" --agent codex",
+            "command": "d=\"$PWD\"; while [ -n \"$d\" ]; do if [ -f \"$d/scripts/hooks/agent_capture_session.py\" ] && { [ -f \"$d/AGENT_RULES.md\" ] || [ -e \"$d/.git\" ] || [ -e \"$d/.hg\" ] || [ -e \"$d/.sl\" ]; }; then exec python3 \"$d/scripts/hooks/agent_capture_session.py\" --agent codex; fi; [ \"$d\" = / ] && break; d=\"${d%/*}\"; [ -n \"$d\" ] || d=/; done; echo \"agent-lock: managed project root not found from $PWD\" >&2",
             "statusMessage": "Recording Codex session metadata"
           }
         ]
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/scripts/hooks/agent_lock_guard.py\" --agent codex",
+            "command": "d=\"$PWD\"; while [ -n \"$d\" ]; do if [ -f \"$d/scripts/hooks/agent_lock_guard.py\" ] && { [ -f \"$d/AGENT_RULES.md\" ] || [ -e \"$d/.git\" ] || [ -e \"$d/.hg\" ] || [ -e \"$d/.sl\" ]; }; then exec python3 \"$d/scripts/hooks/agent_lock_guard.py\" --agent codex; fi; [ \"$d\" = / ] && break; d=\"${d%/*}\"; [ -n \"$d\" ] || d=/; done; printf '%s\\n' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"agent-lock guard denied edit: managed_root_unresolved\"}}'",
             "statusMessage": "Checking agent-lock claims"
           }
         ]
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/scripts/hooks/agent_claim_session.py\"",
+            "command": "d=\"$PWD\"; while [ -n \"$d\" ]; do if [ -f \"$d/scripts/hooks/agent_claim_session.py\" ] && { [ -f \"$d/AGENT_RULES.md\" ] || [ -e \"$d/.git\" ] || [ -e \"$d/.hg\" ] || [ -e \"$d/.sl\" ]; }; then exec python3 \"$d/scripts/hooks/agent_claim_session.py\"; fi; [ \"$d\" = / ] && break; d=\"${d%/*}\"; [ -n \"$d\" ] || d=/; done",
             "statusMessage": "Binding agent-lock claim to Codex session"
           }
         ]

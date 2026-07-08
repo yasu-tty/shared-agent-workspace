@@ -179,6 +179,8 @@ Codex patch target extraction belongs to the Codex hook bridge, not to the commo
 
 For Codex CLI, project-local hooks require the project `.codex/` layer and the exact hook definition hash to be trusted. Use `/hooks` to inspect hook sources, review / trust changed hooks, and confirm the guard bridge is enabled. For non-CLI Codex surfaces, use the available equivalent inspection mechanism plus allow / deny fixtures before claiming hard-block coverage.
 
+Codex managed hook commands resolve the managed project root without Git: each command searches upward from its execution directory for the target hook script paired with a root marker (`AGENT_RULES.md` or a `.git` / `.hg` / `.sl` entry). When no managed root is found, the SessionStart recorder reports a warning only, the pre-edit guard fails closed with `managed_root_unresolved`, and the claim-session bridge performs no rewrite. `agent_claim_session.py` applies the same managed-root criteria (a root marker paired with `scripts/agent-lock`) when matching direct claim commands, so non-Git managed roots are supported for session injection.
+
 Claim paths are normalized to repository-relative paths after symlink resolution and repository-root containment checks. Paths outside the repository root are rejected before acquisition.
 
 The CLI stores local runtime claim metadata under `.agents/runtime/locks/`. Hook session records are stored under `.agents/runtime/agent-sessions/`. These directories are ignored and must not be treated as shared truth. Stale, missing-owner, malformed-owner, or otherwise suspicious claims should be reported for human or owner judgment; do not automatically delete another actor's claim without explicit approval.

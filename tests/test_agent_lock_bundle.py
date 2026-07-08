@@ -113,6 +113,22 @@ class AgentLockBundleTests(unittest.TestCase):
         self.assertEqual(1, upgraded["custom"])
         self.assertTrue(bundle.same_groups(bundle.managed_groups(upgraded), json.loads((TEMPLATES / ".claude/settings.json").read_text())["hooks"]))
 
+    def test_known_v1_codex_config_upgrades_to_v2(self) -> None:
+        target = self.make_target()
+        self.copy_assets(target, "codex")
+        config = target / ".codex/config.toml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_bytes((TEMPLATES / ".codex/config.toml").read_bytes())
+        path = target / ".codex/hooks.json"
+        path.write_text(json.dumps({"hooks": bundle.V1_CODEX_GROUPS, "custom": 1}), encoding="utf-8")
+        report = bundle.reconcile_agent_lock_bundle(target, TEMPLATES, ["codex"])
+        self.assertEqual("upgraded", report["agents"]["codex"]["reconcile"])
+        self.assertEqual(1, report["agents"]["codex"]["bundle_version_before"])
+        self.assertEqual(bundle.BUNDLE_VERSION, report["agents"]["codex"]["bundle_version_after"])
+        upgraded = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(1, upgraded["custom"])
+        self.assertTrue(bundle.same_groups(bundle.managed_groups(upgraded), json.loads((TEMPLATES / ".codex/hooks.json").read_text())["hooks"]))
+
     def test_unknown_managed_asset_is_manual_required(self) -> None:
         target = self.make_target()
         path = target / "scripts/hooks/agent_lock_guard.py"

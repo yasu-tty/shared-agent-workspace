@@ -111,6 +111,23 @@ class ClaimSessionBridgeTests(unittest.TestCase):
         output = self.run_bridge(f"{executable} claim --path tmp/example", cwd=REPO_ROOT / "docs")
         self.assertIn("--session-id session-a", output["hookSpecificOutput"]["updatedInput"]["command"])
 
+    def test_simple_claim_receives_session_in_non_git_managed_root(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "AGENT_RULES.md").write_text("# rules\n", encoding="utf-8")
+            scripts = root / "scripts"
+            scripts.mkdir()
+            (scripts / "agent-lock").write_text("#!/bin/sh\n", encoding="utf-8")
+            output = self.run_bridge("scripts/agent-lock claim --path tmp/example", cwd=root)
+            self.assertIn("--session-id session-a", output["hookSpecificOutput"]["updatedInput"]["command"])
+
+    def test_marker_without_managed_cli_is_not_treated_as_root(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "AGENT_RULES.md").write_text("# rules\n", encoding="utf-8")
+            output = self.run_bridge("scripts/agent-lock claim --path tmp/example", cwd=root)
+            self.assertEqual({}, output)
+
 
 class CodexGuardBridgeTests(unittest.TestCase):
     def hook_input(self, target: str, *, cwd: Path) -> dict:
@@ -168,6 +185,94 @@ class CodexGuardBridgeTests(unittest.TestCase):
         output = json.loads(stdout.getvalue())
         self.assertEqual("deny", output["hookSpecificOutput"]["permissionDecision"])
         self.assertIn("missing_hook_cwd", output["systemMessage"])
+
+
+class RepoRootDiscoveryTests(unittest.TestCase):
+    def test_nearest_managed_marker_wins_over_outer_git(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            outer = Path(directory)
+            (outer / ".git").mkdir()
+            inner = outer / "vendor" / "managed"
+            inner.mkdir(parents=True)
+            (inner / "AGENT_RULES.md").write_text("# rules\n", encoding="utf-8")
+            start = inner / "scripts" / "hooks"
+            start.mkdir(parents=True)
+            self.assertEqual(inner, capture.find_repo_root(start))
+
+    def test_non_git_vcs_marker_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".hg").mkdir()
+            start = root / "scripts" / "hooks"
+            start.mkdir(parents=True)
+            self.assertEqual(root, capture.find_repo_root(start))
+
+
+class CodexHookCommandTests(unittest.TestCase):
+    """Run the literal .codex/hooks.json command strings against fixture roots."""
+
+    def hook_command(self, event: str, matcher: str) -> str:
+        config = json.loads((REPO_ROOT / ".codex/hooks.json").read_text(encoding="utf-8"))
+        for group in config["hooks"][event]:
+            if group["matcher"] == matcher:
+                return group["hooks"][0]["command"]
+        raise AssertionError(f"missing hook command: {event} {matcher}")
+
+    def run_command(self, command: str, *, cwd: Path, payload: dict | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["sh", "-c", command],
+            input=json.dumps(payload or {}),
+            text=True,
+            capture_output=True,
+            cwd=cwd,
+        )
+
+    def managed_root(self, directory: str, *scripts: str) -> Path:
+        root = Path(directory)
+        (root / "AGENT_RULES.md").write_text("# rules\n", encoding="utf-8")
+        (root / "scripts" / "hooks").mkdir(parents=True)
+        for name in scripts:
+            (root / "scripts" / name).write_bytes((REPO_ROOT / "scripts" / name).read_bytes())
+        return root
+
+    def test_capture_command_records_session_in_non_git_root_from_nested_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.managed_root(directory, "hooks/agent_capture_session.py")
+            nested = root / "docs"
+            nested.mkdir()
+            payload = {"session_id": "fixture", "cwd": nested.as_posix(), "hook_event_name": "SessionStart"}
+            command = self.hook_command("SessionStart", "startup|resume|clear|compact")
+            result = self.run_command(command, cwd=nested, payload=payload)
+            self.assertEqual(0, result.returncode, result.stderr)
+            records = list((root / ".agents/runtime/agent-sessions/codex").glob("*.json"))
+            self.assertEqual(1, len(records))
+
+    def test_guard_command_runs_resolved_script_in_non_git_root(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.managed_root(directory, "hooks/agent_lock_guard.py", "agent_lock.py")
+            command = self.hook_command("PreToolUse", "Edit|Write")
+            result = self.run_command(command, cwd=root, payload={"hook_event_name": "SessionStart"})
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual("", result.stdout.strip())
+
+    def test_guard_command_fails_closed_without_managed_root(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            command = self.hook_command("PreToolUse", "Edit|Write")
+            result = self.run_command(command, cwd=Path(directory))
+            self.assertEqual(0, result.returncode, result.stderr)
+            output = json.loads(result.stdout)
+            self.assertEqual("deny", output["hookSpecificOutput"]["permissionDecision"])
+            self.assertIn("managed_root_unresolved", output["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_capture_and_claim_commands_are_quiet_no_ops_without_managed_root(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = Path(directory)
+            capture_result = self.run_command(self.hook_command("SessionStart", "startup|resume|clear|compact"), cwd=cwd)
+            self.assertEqual(0, capture_result.returncode)
+            self.assertIn("managed project root not found", capture_result.stderr)
+            claim_result = self.run_command(self.hook_command("PreToolUse", "Bash"), cwd=cwd)
+            self.assertEqual(0, claim_result.returncode)
+            self.assertEqual("", claim_result.stdout.strip())
 
 
 if __name__ == "__main__":

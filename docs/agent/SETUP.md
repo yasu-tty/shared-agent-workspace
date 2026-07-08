@@ -9,6 +9,9 @@
 ### Codex
 - `.codex/config.toml` を調整する
 - `.codex/hooks.json` は project-root 基準の managed `agent-lock` bundle として既定で配置される
+- hook コマンドは実行時 cwd から上方向に「対象 hook script と root marker（`AGENT_RULES.md` または `.git` / `.hg` / `.sl`）の組」を探索して project root を解決する。Git コマンドや Git worktree は不要
+- root を解決できない場合、SessionStart 記録は警告のみで終了し、`Edit|Write` の pre-edit guard は `managed_root_unresolved` で fail closed し、`Bash` の claim-session bridge は書き換えを行わない
+- `.codex/config.toml` の `project_root_markers` には `AGENT_RULES.md` が含まれ、VCS marker のない導入先でも project layer を認識できる
 - bootstrap は既存の安全な project-local hook を保持して managed group だけを追加する。inline hook、明示 disable、競合する Bash rewrite、未知の managed entry / asset は書き換えず `manual_required` にする
 - Codex CLI では project `.codex/` layer と hook definition hash を trust し、`/hooks` で guard bridge が有効であることを確認する
 - claim なし fixture が allow され、claim あり fixture が deny されて対象 file が未変更であることを確認してから hard-block coverage とみなす
