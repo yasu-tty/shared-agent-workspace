@@ -17,7 +17,7 @@ from typing import Any
 
 
 BUNDLE_ID = "agent-lock"
-BUNDLE_VERSION = 2
+BUNDLE_VERSION = 3
 REPORT_VERSION = 1
 AGENTS = ("codex", "claude-code")
 CONFIG_PATHS = {
@@ -48,6 +48,10 @@ PREDECESSOR_ASSET_HASHES: dict[int, dict[str, str]] = {
     1: {
         "scripts/hooks/agent_capture_session.py": "8edc7198ea203c38dad95ccdef0591058799dd5378783227fb74b98b60e39082",
         "scripts/hooks/agent_claim_session.py": "71d6a17855f50abf49c9162d17acff3c419142f5106181a5674686f48466dbda",
+    },
+    2: {
+        "scripts/agent_lock.py": "0412701ff00d1980eb7023563e4e663c9081c7c98b624e52f343484dca8d46b4",
+        "scripts/hooks/agent_lock_guard.py": "00f4e4e378ff7becc4624682a7c50e385d5a5dc3a142d6c1415217c7604702ee",
     },
 }
 MANAGED_SCRIPT_NAMES = (
@@ -137,12 +141,82 @@ V1_CODEX_GROUPS: dict[str, list[dict[str, Any]]] = {
         },
     ],
 }
+V2_CODEX_GROUPS: dict[str, list[dict[str, Any]]] = {
+    "SessionStart": [
+        {
+            "matcher": "startup|resume|clear|compact",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": 'd="$PWD"; while [ -n "$d" ]; do if [ -f "$d/scripts/hooks/agent_capture_session.py" ] && { [ -f "$d/AGENT_RULES.md" ] || [ -e "$d/.git" ] || [ -e "$d/.hg" ] || [ -e "$d/.sl" ]; }; then exec python3 "$d/scripts/hooks/agent_capture_session.py" --agent codex; fi; [ "$d" = / ] && break; d="${d%/*}"; [ -n "$d" ] || d=/; done; echo "agent-lock: managed project root not found from $PWD" >&2',
+                    "statusMessage": "Recording Codex session metadata",
+                }
+            ],
+        }
+    ],
+    "PreToolUse": [
+        {
+            "matcher": "Edit|Write",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": 'd="$PWD"; while [ -n "$d" ]; do if [ -f "$d/scripts/hooks/agent_lock_guard.py" ] && { [ -f "$d/AGENT_RULES.md" ] || [ -e "$d/.git" ] || [ -e "$d/.hg" ] || [ -e "$d/.sl" ]; }; then exec python3 "$d/scripts/hooks/agent_lock_guard.py" --agent codex; fi; [ "$d" = / ] && break; d="${d%/*}"; [ -n "$d" ] || d=/; done; printf \'%s\\n\' \'{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"agent-lock guard denied edit: managed_root_unresolved"}}\'',
+                    "statusMessage": "Checking agent-lock claims",
+                }
+            ],
+        },
+        {
+            "matcher": "Bash",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": 'd="$PWD"; while [ -n "$d" ]; do if [ -f "$d/scripts/hooks/agent_claim_session.py" ] && { [ -f "$d/AGENT_RULES.md" ] || [ -e "$d/.git" ] || [ -e "$d/.hg" ] || [ -e "$d/.sl" ]; }; then exec python3 "$d/scripts/hooks/agent_claim_session.py"; fi; [ "$d" = / ] && break; d="${d%/*}"; [ -n "$d" ] || d=/; done',
+                    "statusMessage": "Binding agent-lock claim to Codex session",
+                }
+            ],
+        },
+    ],
+}
+V2_CLAUDE_GROUPS: dict[str, list[dict[str, Any]]] = {
+    "SessionStart": [
+        {
+            "matcher": "startup|resume|clear|compact",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": "python3",
+                    "args": [
+                        "${CLAUDE_PROJECT_DIR}/scripts/hooks/agent_capture_session.py",
+                        "--agent",
+                        "claude-code",
+                    ],
+                }
+            ],
+        }
+    ],
+    "PreToolUse": [
+        {
+            "matcher": "Edit|Write",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": "python3",
+                    "args": [
+                        "${CLAUDE_PROJECT_DIR}/scripts/hooks/agent_lock_guard.py",
+                        "--agent",
+                        "claude-code",
+                    ],
+                }
+            ],
+        }
+    ],
+}
 # Managed hook-group shapes from earlier bundle generations, recognized for
 # in-place upgrade. Claude v1 groups equal the current desired config, so the
 # desired-config comparison already covers them.
 PREDECESSOR_GROUPS: dict[str, dict[int, dict[str, list[dict[str, Any]]]]] = {
-    "codex": {0: V0_GROUPS["codex"], 1: V1_CODEX_GROUPS},
-    "claude-code": {0: V0_GROUPS["claude-code"]},
+    "codex": {0: V0_GROUPS["codex"], 1: V1_CODEX_GROUPS, 2: V2_CODEX_GROUPS},
+    "claude-code": {0: V0_GROUPS["claude-code"], 2: V2_CLAUDE_GROUPS},
 }
 
 

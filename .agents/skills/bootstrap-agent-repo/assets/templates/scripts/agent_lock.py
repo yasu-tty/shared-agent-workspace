@@ -12,13 +12,15 @@ import secrets
 import shutil
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 
 EX_TEMPFAIL = 75
 DEFAULT_STALE_SECONDS = 3600
+TOKEN_PREFIX = "claim_"
 SCRIPT_PATH = Path(__file__).resolve()
 REPO_ROOT = SCRIPT_PATH.parent.parent.resolve()
+TMP_ROOT = Path("/tmp").resolve()
 LOCK_ROOT = REPO_ROOT / ".agents" / "runtime" / "locks"
 REQUIRED_OWNER_FIELDS = {
     "version",
@@ -44,6 +46,18 @@ class PathPolicyError(Exception):
 
 class RegistryUnavailableError(Exception):
     pass
+
+
+class CanonicalPath(NamedTuple):
+    namespace: str
+    normalized_path: str
+    display: str
+
+    @property
+    def hash_input(self) -> str:
+        if self.namespace == "repo":
+            return self.normalized_path
+        return f"{self.namespace}\0{self.normalized_path}"
 
 
 def utc_now() -> dt.datetime:
@@ -77,7 +91,7 @@ def path_display(path: str) -> str:
         return str(path)
 
 
-def normalize_path(path: str) -> tuple[str, str]:
+def canonicalize_path(path: str) -> CanonicalPath:
     raw = Path(path).expanduser()
     if not raw.is_absolute():
         raw = REPO_ROOT / raw
@@ -88,20 +102,35 @@ def normalize_path(path: str) -> tuple[str, str]:
     try:
         normalized = absolute.relative_to(REPO_ROOT).as_posix()
     except ValueError:
-        raise PathPolicyError(f"path_outside_repo: {path_display(path)}")
-    return normalized, normalized
+        try:
+            absolute.relative_to(TMP_ROOT)
+        except ValueError:
+            raise PathPolicyError(f"path_outside_supported_namespaces: {path_display(path)}")
+        normalized = absolute.as_posix()
+        return CanonicalPath("tmp", normalized, normalized)
+    return CanonicalPath("repo", normalized, normalized)
 
 
-def paths_overlap(left: str, right: str) -> bool:
+def normalize_path(path: str) -> tuple[str, str]:
+    """Return the canonical path text and display value for compatibility."""
+    identity = canonicalize_path(path)
+    return identity.normalized_path, identity.display
+
+
+def paths_overlap(left: str, right: str, *, namespace: str = "repo") -> bool:
+    root = "." if namespace == "repo" else TMP_ROOT.as_posix()
+    if left == root or right == root:
+        return True
     return left == right or left.startswith(f"{right}/") or right.startswith(f"{left}/")
 
 
-def path_hash(normalized_path: str) -> str:
-    return hashlib.sha256(normalized_path.encode("utf-8")).hexdigest()
+def path_hash(normalized_path: str, *, namespace: str = "repo") -> str:
+    hash_input = normalized_path if namespace == "repo" else f"{namespace}\0{normalized_path}"
+    return hashlib.sha256(hash_input.encode("utf-8")).hexdigest()
 
 
-def lock_dir_for(normalized_path: str) -> Path:
-    return LOCK_ROOT / f"{path_hash(normalized_path)}.lock"
+def lock_dir_for(normalized_path: str, *, namespace: str = "repo") -> Path:
+    return LOCK_ROOT / f"{path_hash(normalized_path, namespace=namespace)}.lock"
 
 
 def owner_path(lock_dir: Path) -> Path:
@@ -137,6 +166,48 @@ def lock_dir_mtime(lock_dir: Path) -> dt.datetime | None:
         return None
 
 
+def is_supported_record_version(value: Any) -> bool:
+    return type(value) is int and value in {1, 2}
+
+
+def owner_identity_consistent(data: dict[str, Any], lock_dir: Path) -> bool:
+    version = data.get("version")
+    if not is_supported_record_version(version):
+        return False
+    declared_namespace = data.get("namespace")
+    if version == 1:
+        if declared_namespace is not None:
+            return False
+        namespace = "repo"
+    elif version == 2:
+        if declared_namespace not in {"repo", "tmp"}:
+            return False
+        namespace = declared_namespace
+    else:
+        return False
+
+    normalized = data.get("normalized_path")
+    if not isinstance(normalized, str) or not normalized:
+        return False
+    candidate = Path(normalized)
+    if candidate.as_posix() != normalized or ".." in candidate.parts:
+        return False
+    if namespace == "repo":
+        if candidate.is_absolute():
+            return False
+    else:
+        if not candidate.is_absolute():
+            return False
+        try:
+            candidate.relative_to(TMP_ROOT)
+        except ValueError:
+            return False
+
+    expected_hash = path_hash(normalized, namespace=namespace)
+    lock_hash = lock_dir.name.removesuffix(".lock") if lock_dir.name.endswith(".lock") else ""
+    return data.get("hash") == expected_hash and lock_hash == expected_hash
+
+
 def lock_record(lock_dir: Path, *, now: dt.datetime | None = None) -> dict[str, Any]:
     owner = read_owner(lock_dir)
     missing_owner = owner is None
@@ -145,6 +216,12 @@ def lock_record(lock_dir: Path, *, now: dt.datetime | None = None) -> dict[str, 
     missing_required_fields = []
     if data and not invalid_owner:
         missing_required_fields = sorted(field for field in REQUIRED_OWNER_FIELDS if field not in data)
+        version = data.get("version")
+        if (not is_supported_record_version(version) or version != 1) and "namespace" not in data:
+            missing_required_fields.append("namespace")
+    namespace = data.get("namespace", "repo") if data else None
+    invalid_namespace = namespace not in {"repo", "tmp"} if namespace is not None else False
+    identity_consistent = bool(data) and not invalid_owner and owner_identity_consistent(data, lock_dir)
     normalized = data.get("normalized_path")
     if not normalized:
         normalized = data.get("path") or ""
@@ -176,11 +253,16 @@ def lock_record(lock_dir: Path, *, now: dt.datetime | None = None) -> dict[str, 
         suspicious_reason = "invalid_owner_metadata"
     elif missing_required_fields:
         suspicious_reason = "missing_required_metadata"
+    elif invalid_namespace:
+        suspicious_reason = "invalid_namespace_metadata"
+    elif not identity_consistent:
+        suspicious_reason = "inconsistent_identity_metadata"
     elif not updated_at:
         suspicious_reason = "missing_timestamp_metadata"
     suspicious = suspicious_reason is not None
     return {
         "path": display,
+        "namespace": namespace,
         "normalized_path": normalized,
         "hash": lock_dir.name.removesuffix(".lock"),
         "lock_dir": display_repo_path(lock_dir),
@@ -200,6 +282,7 @@ def lock_record(lock_dir: Path, *, now: dt.datetime | None = None) -> dict[str, 
         "suspicious": suspicious,
         "suspicious_reason": suspicious_reason,
         "missing_required_fields": missing_required_fields,
+        "identity_consistent": identity_consistent,
         "initializing": missing_owner,
         "invalid": invalid_owner,
     }
@@ -217,8 +300,10 @@ def claim_one(
     stale_after_seconds: int,
     token: str,
 ) -> dict[str, Any]:
-    normalized, display = normalize_path(path)
-    lock_dir = lock_dir_for(normalized)
+    identity = canonicalize_path(path)
+    normalized = identity.normalized_path
+    display = identity.display
+    lock_dir = lock_dir_for(normalized, namespace=identity.namespace)
     LOCK_ROOT.mkdir(parents=True, exist_ok=True)
     try:
         lock_dir.mkdir()
@@ -228,10 +313,11 @@ def claim_one(
 
     now = format_time(utc_now())
     record = {
-        "version": 1,
+        "version": 2,
         "path": display,
+        "namespace": identity.namespace,
         "normalized_path": normalized,
-        "hash": path_hash(normalized),
+        "hash": path_hash(normalized, namespace=identity.namespace),
         "token": token,
         "actor": actor,
         "plan": plan,
@@ -258,6 +344,7 @@ def claim_one(
     return {
         "ok": True,
         "path": display,
+        "namespace": identity.namespace,
         "normalized_path": normalized,
         "hash": record["hash"],
         "token": token,
@@ -266,8 +353,10 @@ def claim_one(
 
 
 def release_one(path: str, *, token: str) -> dict[str, Any]:
-    normalized, display = normalize_path(path)
-    lock_dir = lock_dir_for(normalized)
+    identity = canonicalize_path(path)
+    normalized = identity.normalized_path
+    display = identity.display
+    lock_dir = lock_dir_for(normalized, namespace=identity.namespace)
     if not lock_dir.exists():
         return {"ok": False, "path": display, "error": "not_claimed"}
     owner = read_owner(lock_dir)
@@ -290,10 +379,10 @@ def release_one(path: str, *, token: str) -> dict[str, Any]:
 
 
 def unique_sorted_paths(paths: list[str]) -> list[str]:
-    by_normalized: dict[str, str] = {}
+    by_normalized: dict[tuple[str, str], str] = {}
     for path in paths:
-        normalized, _ = normalize_path(path)
-        by_normalized.setdefault(normalized, path)
+        identity = canonicalize_path(path)
+        by_normalized.setdefault((identity.namespace, identity.normalized_path), path)
     return [by_normalized[key] for key in sorted(by_normalized)]
 
 
@@ -302,7 +391,7 @@ def path_policy_error_payload(exc: PathPolicyError) -> dict[str, Any]:
 
 
 def cmd_claim(args: argparse.Namespace) -> int:
-    token = secrets.token_urlsafe(24)
+    token = f"{TOKEN_PREFIX}{secrets.token_urlsafe(24)}"
     acquired: list[dict[str, Any]] = []
     conflicts: list[dict[str, Any]] = []
     try:
@@ -400,8 +489,14 @@ def guard_targets(
     try:
         targets = []
         for path in unique_sorted_paths(paths):
-            normalized, display = normalize_path(path)
-            targets.append({"path": display, "normalized_path": normalized})
+            identity = canonicalize_path(path)
+            targets.append(
+                {
+                    "path": identity.display,
+                    "namespace": identity.namespace,
+                    "normalized_path": identity.normalized_path,
+                }
+            )
     except PathPolicyError as exc:
         return {
             "ok": False,
@@ -426,10 +521,16 @@ def guard_targets(
 
     findings: list[dict[str, Any]] = []
     for target in targets:
+        target_namespace = target["namespace"]
         target_path = target["normalized_path"]
         for _lock_dir, lock, owner in lock_items:
+            lock_namespace = lock.get("namespace")
             lock_path = lock.get("normalized_path") or ""
-            if not lock_path and lock.get("suspicious"):
+            if (
+                not lock_path
+                or lock_namespace not in {"repo", "tmp"}
+                or lock.get("identity_consistent") is False
+            ) and lock.get("suspicious"):
                 findings.append(
                     {
                         "target": target,
@@ -439,7 +540,9 @@ def guard_targets(
                     }
                 )
                 continue
-            if not lock_path or not paths_overlap(target_path, lock_path):
+            if lock_namespace != target_namespace:
+                continue
+            if not lock_path or not paths_overlap(target_path, lock_path, namespace=target_namespace):
                 continue
             if same_owner(lock, owner=owner, actor=actor, session_id=session_id, token=token):
                 continue
@@ -497,13 +600,15 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     try:
-        normalized, display = normalize_path(args.path)
+        identity = canonicalize_path(args.path)
     except PathPolicyError as exc:
         emit(path_policy_error_payload(exc), pretty=args.pretty)
         return 2
-    lock_dir = lock_dir_for(normalized)
+    normalized = identity.normalized_path
+    display = identity.display
+    lock_dir = lock_dir_for(normalized, namespace=identity.namespace)
     if not lock_dir.exists():
-        emit({"ok": True, "path": display, "claimed": False}, pretty=args.pretty)
+        emit({"ok": True, "path": display, "namespace": identity.namespace, "claimed": False}, pretty=args.pretty)
         return 0
     try:
         lock = lock_record(lock_dir)
@@ -511,7 +616,10 @@ def cmd_status(args: argparse.Namespace) -> int:
         emit({"ok": False, "path": display, "error": "registry_unavailable", "detail": str(exc)}, pretty=args.pretty)
         return 2
     else:
-        emit({"ok": True, "path": display, "claimed": True, "lock": lock}, pretty=args.pretty)
+        emit(
+            {"ok": True, "path": display, "namespace": identity.namespace, "claimed": True, "lock": lock},
+            pretty=args.pretty,
+        )
         return 0
 
 
@@ -533,6 +641,8 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
         "registry": {
             "path": display_repo_path(LOCK_ROOT),
             "exists": LOCK_ROOT.exists(),
+            "scope": "repository",
+            "repository_root": REPO_ROOT.as_posix(),
         },
     }
     if args.path:

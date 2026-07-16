@@ -14,7 +14,12 @@
 - [ ] Codex の `agent-lock` guard hook を hard block とみなす前に、claim-free fixture が allow され、claim-conflict fixture が deny されて対象 file が未変更であることを確認した
 - [ ] bootstrap の `agent_lock_bundle` reportでClaude Codeが意図したreconcile結果であり、managed policyがproject hooksをblockしていないことを確認した
 - [ ] Claude Code はリポジトリ直下から起動し、`docs/` などリポジトリ直下より深いディレクトリから起動した場合はrootの`.claude/settings.json`が読み込まれず、SessionStartと編集前確認が動作しない可能性があることを運用者へ明示した
-- [ ] Claude Code の `SessionStart` capture / environment exportと`PreToolUse(Edit|Write)` guardが意図したprojectで動作し、same-session allowとclaim-conflict denyを確認した
+- [ ] Claude Code の `SessionStart` capture / environment exportと`PreToolUse(Edit|Write|MultiEdit)` guardが意図したprojectで動作し、repo / symlink-resolved `/tmp` のno-claim allow、same-session allow、other-session conflict denyを確認した
+- [ ] `/tmp` claim はrepository-local coordinationであってmachine-wide lockではなく、platform permissionが書き込み可否を決め、秘密情報や共有不可データを`/tmp`へ置かないことを運用者へ明示した
+- [ ] 古いagent-lock bundleへdowngradeする場合は、current CLIで`tmp` claimをlist / diagnoseし、owned claimだけをreleaseし、other-owner / stale / suspicious claimが残るときはhuman resolutionまで停止する手順を確認した
+- [ ] Claude Code の plan-required guard を使う場合は `--plan-required-hooks claude-code --plan-required-mode warning-only` から導入し、bootstrap の `plan_required_bundle` report が `created`, `merged`, `already_configured` のいずれかであることを確認した
+- [ ] `plan-required` を hard block とみなす前に、`plans/*.md` 編集が許可され、未計画 non-plan 編集が警告または拒否され、実行可能 PLAN に明示された target だけが許可されることを確認した
+- [ ] `plan-required` は Bash 書き込み、未捕捉 tool、repo root より深いディレクトリ起動で読み込まれない `.claude/settings.json` までは保護しないことを運用者へ明示した
 - [ ] `.claude/settings.local.json.example` は個人設定として扱い、共有しない方針を確認した
 - [ ] `.mcp.json.example` を必要な範囲だけ `.mcp.json` に反映した
 - [ ] `.agents/runtime/.gitignore` が存在し、agent の実行時データを共有対象にしないことを確認した

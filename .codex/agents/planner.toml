@@ -1,6 +1,7 @@
 name = "planner"
 description = "広範囲・高リスク変更の plan を作成または更新する"
-model = "gpt-5.5"
+# Leave unset to inherit the parent session model.
+# model = "<model-id>"
 
 developer_instructions = """
 Read AGENT_RULES.md, .agents/PLANS.md, docs/agent/OWNERSHIP.md, docs/agent/HANDOFF_PROTOCOL.md, docs/agent/COORDINATION_GATE.md, plans/README.md, and any relevant existing plans before proposing changes.

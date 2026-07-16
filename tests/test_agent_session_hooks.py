@@ -171,10 +171,54 @@ class CodexGuardBridgeTests(unittest.TestCase):
         self.assertIn("invalid_target_path", output["systemMessage"])
 
     def test_codex_guard_canonicalizes_mixed_multi_target_paths(self) -> None:
-        paths = ["nested-relative.md", (REPO_ROOT / "tmp/absolute.md").as_posix()]
+        external_tmp = guard.agent_lock.TMP_ROOT / "agent-lock-guard-absolute.md"
+        paths = ["nested-relative.md", external_tmp.as_posix()]
         canonical, error = guard.canonicalize_codex_targets(paths, {"cwd": (REPO_ROOT / "docs").as_posix()})
         self.assertIsNone(error)
-        self.assertEqual(["docs/nested-relative.md", "tmp/absolute.md"], canonical)
+        self.assertEqual(["docs/nested-relative.md", external_tmp.as_posix()], canonical)
+
+    def test_codex_guard_denies_whole_mixed_call_for_other_external_target(self) -> None:
+        paths = ["nested-relative.md", "/var/tmp/not-supported.md"]
+        canonical, error = guard.canonicalize_codex_targets(paths, {"cwd": (REPO_ROOT / "docs").as_posix()})
+        self.assertEqual([], canonical)
+        self.assertIn("path_outside_supported_namespaces", error)
+
+    def test_codex_patch_move_extracts_source_and_destination(self) -> None:
+        command = """*** Begin Patch
+*** Update File: source.md
+*** Move to: /tmp/agent-lock-moved.md
+@@
+-old
++new
+*** End Patch"""
+        paths, error = guard.extract_apply_patch_targets(command)
+        self.assertIsNone(error)
+        self.assertEqual(["source.md", "/tmp/agent-lock-moved.md"], paths)
+
+    def test_codex_mixed_repo_tmp_conflict_denies_whole_tool_call(self) -> None:
+        tmp_target = (guard.agent_lock.TMP_ROOT / "agent-lock-mixed-conflict.md").as_posix()
+        payload = {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "apply_patch",
+            "session_id": "session-a",
+            "cwd": REPO_ROOT.as_posix(),
+            "tool_input": {
+                "command": f"""*** Begin Patch
+*** Add File: repo-target.md
++repo
+*** Add File: {tmp_target}
++tmp
+*** End Patch"""
+            },
+        }
+        conflict = {"decision": "deny", "reason_code": "active_conflict"}
+        stdout = io.StringIO()
+        with mock.patch.object(guard.agent_lock, "guard_targets", return_value=conflict) as guard_targets, mock.patch(
+            "sys.stdout", stdout
+        ):
+            self.assertEqual(0, guard.handle_codex(payload, warning_only=False))
+        self.assertEqual(["repo-target.md", tmp_target], guard_targets.call_args.args[0])
+        self.assertEqual("deny", json.loads(stdout.getvalue())["hookSpecificOutput"]["permissionDecision"])
 
     def test_codex_guard_fails_closed_without_hook_cwd(self) -> None:
         payload = self.hook_input("missing-cwd.md", cwd=REPO_ROOT)
@@ -185,6 +229,35 @@ class CodexGuardBridgeTests(unittest.TestCase):
         output = json.loads(stdout.getvalue())
         self.assertEqual("deny", output["hookSpecificOutput"]["permissionDecision"])
         self.assertIn("missing_hook_cwd", output["systemMessage"])
+
+
+class ClaudeGuardBridgeTests(unittest.TestCase):
+    def test_multi_edit_routes_file_path_through_common_guard(self) -> None:
+        payload = {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "MultiEdit",
+            "session_id": "session-a",
+            "tool_input": {"file_path": "/tmp/agent-lock-multi-edit.md", "edits": []},
+        }
+        with mock.patch.object(
+            guard.agent_lock,
+            "guard_targets",
+            return_value={"decision": "allow", "reason_code": "allow"},
+        ) as guard_targets:
+            self.assertEqual(0, guard.handle_claude(payload, warning_only=False))
+        self.assertEqual(["/tmp/agent-lock-multi-edit.md"], guard_targets.call_args.args[0])
+
+    def test_multi_edit_without_file_path_fails_closed(self) -> None:
+        payload = {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "MultiEdit",
+            "session_id": "session-a",
+            "tool_input": {"edits": []},
+        }
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            self.assertEqual(2, guard.handle_claude(payload, warning_only=False))
+        self.assertIn("invalid_target_path", stderr.getvalue())
 
 
 class RepoRootDiscoveryTests(unittest.TestCase):

@@ -18,6 +18,8 @@ from agent_lock_bundle import (
     recover_interrupted,
     rollback_transaction,
 )
+from plan_required_bundle import ASSETS as PLAN_REQUIRED_ASSETS
+from plan_required_bundle import reconcile_plan_required_bundle
 
 
 EXCLUDE_FROM_SELF_INSTALL = {
@@ -39,6 +41,10 @@ MANAGED_AGENT_LOCK_PATHS = {
     CODEX_FEATURE_CONFIG.as_posix(),
     *(path.as_posix() for path in CONFIG_PATHS.values()),
     *(path.as_posix() for paths in AGENT_ASSETS.values() for path in paths),
+}
+
+MANAGED_PLAN_REQUIRED_PATHS = {
+    *(path.as_posix() for path in PLAN_REQUIRED_ASSETS),
 }
 
 
@@ -263,6 +269,18 @@ def parse_args() -> argparse.Namespace:
         help="Reconcile the managed agent-lock hook bundle (default: both)",
     )
     parser.add_argument(
+        "--plan-required-hooks",
+        choices=("claude-code", "none"),
+        default="none",
+        help="Reconcile the opt-in Claude Code plan-required hook bundle (default: none)",
+    )
+    parser.add_argument(
+        "--plan-required-mode",
+        choices=("warning-only", "enforce"),
+        default="warning-only",
+        help="Mode for the opt-in plan-required hook bundle (default: warning-only)",
+    )
+    parser.add_argument(
         "--recover-agent-lock-bundle",
         action="store_true",
         help="Roll back an interrupted prepared agent-lock bundle transaction and exit",
@@ -324,7 +342,7 @@ def main() -> int:
     }[args.agent_lock_hooks]
     if bundle_agents and not args.dry_run:
         ensure_no_active_transaction(target_dir)
-    bundle_excludes = sorted(MANAGED_AGENT_LOCK_PATHS) if bundle_agents else []
+    bundle_excludes = sorted(MANAGED_PLAN_REQUIRED_PATHS | (MANAGED_AGENT_LOCK_PATHS if bundle_agents else set()))
 
     plans = build_plan(
         templates_dir,
@@ -363,10 +381,24 @@ def main() -> int:
             dry_run=args.dry_run,
         )
         print("agent_lock_bundle=" + json.dumps(bundle_report, sort_keys=True))
+    plan_required_report = None
+    if args.plan_required_hooks != "none":
+        plan_required_report = reconcile_plan_required_bundle(
+            target_dir,
+            templates_dir,
+            args.plan_required_hooks,
+            args.plan_required_mode,
+            dry_run=args.dry_run,
+        )
+        print("plan_required_bundle=" + json.dumps(plan_required_report, sort_keys=True))
     print("done")
     if bundle_report and bundle_report["overall"] == "error":
         return 1
     if bundle_report and bundle_report["overall"] in {"partial", "blocked"}:
+        return 2
+    if plan_required_report and plan_required_report["overall"] == "error":
+        return 1
+    if plan_required_report and plan_required_report["overall"] in {"partial", "blocked"}:
         return 2
     return 0
 

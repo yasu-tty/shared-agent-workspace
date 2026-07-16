@@ -217,7 +217,7 @@ def handle_claude(hook_input: dict[str, Any], *, warning_only: bool) -> int:
         return deny("claude-code", hook_input["_error"], details)
     if hook_input.get("hook_event_name") != "PreToolUse":
         return allow()
-    if hook_input.get("tool_name") not in {"Edit", "Write"}:
+    if hook_input.get("tool_name") not in {"Edit", "Write", "MultiEdit"}:
         return allow()
 
     tool_input = hook_input.get("tool_input")

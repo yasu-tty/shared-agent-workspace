@@ -22,7 +22,9 @@
 - bootstrap は既存の安全な project-local hook を保持し、`disableAllHooks: true` や未知の managed entry がある場合は書き換えない
 - Claude Code はリポジトリ直下を作業ディレクトリとして起動する。`docs/` など、リポジトリ直下より深いディレクトリから起動すると、リポジトリ直下の `.claude/settings.json` が読み込まれず、SessionStart の記録処理とファイル編集前の競合確認処理が実行されない場合がある
 - `${CLAUDE_PROJECT_DIR}` は設定ファイルが読み込まれた後のコマンド位置を安定させるための値であり、深いディレクトリから起動した際にリポジトリ直下の設定ファイルを自動発見させるものではない。この条件では `agent-lock` による保護を主張しない
-- `agent-lock` の pre-edit guard を有効化する場合は、`PreToolUse` の `Edit|Write` hook が意図した project だけで有効になることを確認する
+- `agent-lock` の pre-edit guard を有効化する場合は、`PreToolUse` の `Edit|Write|MultiEdit` hook が意図した project だけで有効になることを確認する
+- `plan-required` guard は opt-in であり、`PreToolUse` の `Edit|Write|MultiEdit` に対して、non-plan file 編集前に実行可能な `plans/*.md` が対象 file を明示しているか確認する
+- `plan-required` guard は Bash 経由の書き込み、OS / filesystem 全体の強制、深いディレクトリ起動で読み込まれない `.claude/settings.json` までは保護しない
 - `.claude/settings.local.json.example` は個人用として使う
 - `.claude/rules/` と `.claude/agents/` を必要に応じて調整する
 
@@ -52,6 +54,17 @@ python3 .agents/skills/bootstrap-agent-repo/scripts/bootstrap.py --target . --ye
 ```
 
 既定では Codex と Claude Code の managed `agent-lock` bundle をreconcileする。片方だけを対象にする場合は `--agent-lock-hooks codex` または `--agent-lock-hooks claude-code`、hook bundleを扱わない限定作業では `--agent-lock-hooks none` を指定する。
+
+Claude Code の plan-required guard は既定では有効化しない。導入する場合は、まず `warning-only` で警告だけを出し、fixture と実運用確認後に必要なら `enforce` を明示する。
+
+```bash
+python3 .agents/skills/bootstrap-agent-repo/scripts/bootstrap.py --target . --agent-lock-hooks claude-code --plan-required-hooks claude-code --plan-required-mode warning-only --yes
+python3 .agents/skills/bootstrap-agent-repo/scripts/bootstrap.py --target . --agent-lock-hooks claude-code --plan-required-hooks claude-code --plan-required-mode enforce --yes
+```
+
+`plan-required` と `agent-lock` を両方有効にした場合、Claude Code の `PreToolUse` では `plan_required_guard.py` が `agent_lock_guard.py` より先に評価される。これにより、未計画の編集は path claim conflict より前に plan-required の理由で警告または拒否される。
+
+両方を有効にした構成では、`Edit` / `Write` / `MultiEdit` の symlink-resolved `/tmp` target は plan-required の PLAN coverage と agent-lock の claim conflict の両方を通過した場合だけ後段の platform permission 判定へ進む。agent-lock に claim がない場合と同一 session の claim は許可し、他 session の active / stale / suspicious claim は拒否する。`/tmp` 以外の repository-external structured edit は引き続き拒否する。
 
 既存ファイルをテンプレートで更新する場合だけ、差分確認後に以下を使う。
 
@@ -114,3 +127,15 @@ scripts/agent-lock list --pretty
 
 human maintainer は owner、path、timestamp、registry location、parse error、stale / malformed evidence を確認し、必要な場合だけ明示承認のうえで手動修復または削除する。
 hook bridge / parser / registry behavior が壊れている場合は、opt-in の hook 設定を無効化または戻し、既存の advisory `claim` / `release` CLI を残したまま復旧する。
+
+agent-lock の claim registry は repository-local であり、`/tmp` claim も同じ repo の参加者だけを調整する。別 repository や未捕捉 process に対する machine-wide exclusion ではなく、実際の書き込み可否は Codex / Claude Code / OS の platform permission が決める。`/tmp` は共有 scratch 領域になり得るため、秘密情報や共有不可データを置かず、避けられない場合も project のデータ取扱方針と restrictive file mode に従う。
+
+version 2 record は `repo` / `tmp` namespace を明示し、legacy version 1 record は `repo` として読み取る。version 2以前の CLI へ downgrade する前に `scripts/agent-lock list` と `diagnose` で `tmp` claim を確認し、自分が所有する claim を current CLI で release する。他 owner、stale、suspicious な `tmp` claim が残る場合は自動削除せず、human resolution まで downgrade を停止する。
+
+## 8. plan-required guard の復旧
+
+`plan-required guard` は Claude Code の標準編集 tool call に対する project-local の事前確認であり、filesystem 全体の強制ではない。Bash 書き込み、未捕捉 tool、repo root より深いディレクトリから起動して `.claude/settings.json` が読み込まれない場合は first slice の対象外である。
+
+guard が `plan_required_missing`, `target_not_planned`, `plan_not_executable`, `ambiguous_plan_match`, `target_locked`, `invalid_target_path`, `invalid_hook_input`, `plan_scan_failed` などで警告または拒否した場合、まず該当 `plans/*.md` に実行可能な routing、blocking decision がない状態、対象 file の planned ownership を記録する。`/tmp` 配下の scratch file も structured edit では編集として扱い、無条件には許可しない。必要な場合は symlink 解決後の absolute path を PLAN の `Planned files` または `File ownership claims` に明示する。`/tmp` 以外の repository-external target は first slice の coverage 外として拒否する。
+
+誤検知や運用障害がある場合は、`warning-only` に戻すか、bootstrap を `--plan-required-hooks none` のまま使って active `.claude/settings.json` から plan-required の managed group を手動で外す。hard-block coverage を主張する前に、plan file 編集が許可され、未計画 non-plan 編集が拒否され、実行可能 PLAN に明示された対象だけが許可されることを確認する。

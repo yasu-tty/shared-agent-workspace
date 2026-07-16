@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -128,6 +129,71 @@ class AgentLockBundleTests(unittest.TestCase):
         upgraded = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(1, upgraded["custom"])
         self.assertTrue(bundle.same_groups(bundle.managed_groups(upgraded), json.loads((TEMPLATES / ".codex/hooks.json").read_text())["hooks"]))
+
+    def test_v2_predecessor_contract_and_group_shapes_are_exact(self) -> None:
+        self.assertEqual(3, bundle.BUNDLE_VERSION)
+        self.assertEqual(
+            "0412701ff00d1980eb7023563e4e663c9081c7c98b624e52f343484dca8d46b4",
+            bundle.PREDECESSOR_ASSET_HASHES[2]["scripts/agent_lock.py"],
+        )
+        self.assertEqual(
+            "00f4e4e378ff7becc4624682a7c50e385d5a5dc3a142d6c1415217c7604702ee",
+            bundle.PREDECESSOR_ASSET_HASHES[2]["scripts/hooks/agent_lock_guard.py"],
+        )
+        desired_codex = json.loads((TEMPLATES / ".codex/hooks.json").read_text(encoding="utf-8"))["hooks"]
+        self.assertTrue(bundle.same_groups(bundle.V2_CODEX_GROUPS, desired_codex))
+        self.assertEqual("Edit|Write", bundle.V2_CLAUDE_GROUPS["PreToolUse"][0]["matcher"])
+        desired_claude = json.loads((TEMPLATES / ".claude/settings.json").read_text(encoding="utf-8"))["hooks"]
+        self.assertEqual("Edit|Write|MultiEdit", desired_claude["PreToolUse"][0]["matcher"])
+
+    def test_known_v2_claude_bundle_upgrades_assets_and_matcher_to_v3(self) -> None:
+        target = self.make_target()
+        self.copy_assets(target, "claude-code")
+        config_path = target / ".claude/settings.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps({"hooks": bundle.V2_CLAUDE_GROUPS, "custom": 1}), encoding="utf-8")
+        old_core = b"# managed v2 core fixture\n"
+        old_guard = b"# managed v2 guard fixture\n"
+        (target / "scripts/agent_lock.py").write_bytes(old_core)
+        (target / "scripts/hooks/agent_lock_guard.py").write_bytes(old_guard)
+        predecessor_hashes = {
+            "scripts/agent_lock.py": bundle.sha256(old_core),
+            "scripts/hooks/agent_lock_guard.py": bundle.sha256(old_guard),
+        }
+
+        with mock.patch.dict(bundle.PREDECESSOR_ASSET_HASHES[2], predecessor_hashes, clear=True):
+            report = bundle.reconcile_agent_lock_bundle(target, TEMPLATES, ["claude-code"])
+
+        self.assertEqual("full_success", report["overall"])
+        self.assertEqual("upgraded", report["agents"]["claude-code"]["reconcile"])
+        self.assertEqual(2, report["agents"]["claude-code"]["bundle_version_before"])
+        self.assertEqual(3, report["agents"]["claude-code"]["bundle_version_after"])
+        upgraded = json.loads(config_path.read_text(encoding="utf-8"))
+        self.assertEqual(1, upgraded["custom"])
+        self.assertEqual("Edit|Write|MultiEdit", upgraded["hooks"]["PreToolUse"][0]["matcher"])
+        self.assertEqual((TEMPLATES / "scripts/agent_lock.py").read_bytes(), (target / "scripts/agent_lock.py").read_bytes())
+        self.assertEqual(
+            (TEMPLATES / "scripts/hooks/agent_lock_guard.py").read_bytes(),
+            (target / "scripts/hooks/agent_lock_guard.py").read_bytes(),
+        )
+
+    def test_unknown_managed_group_is_manual_required_without_writes(self) -> None:
+        target = self.make_target()
+        self.copy_assets(target, "claude-code")
+        path = target / ".claude/settings.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        unknown = json.loads(json.dumps(bundle.V2_CLAUDE_GROUPS))
+        unknown["PreToolUse"][0]["matcher"] = "Edit|Write|Unknown"
+        before = json.dumps({"hooks": unknown, "custom": "keep"}).encode()
+        path.write_bytes(before)
+        asset_before = (target / "scripts/agent_lock.py").read_bytes()
+
+        report = bundle.reconcile_agent_lock_bundle(target, TEMPLATES, ["claude-code"])
+
+        self.assertEqual("blocked", report["overall"])
+        self.assertEqual("manual_required", report["agents"]["claude-code"]["reconcile"])
+        self.assertEqual(before, path.read_bytes())
+        self.assertEqual(asset_before, (target / "scripts/agent_lock.py").read_bytes())
 
     def test_unknown_managed_asset_is_manual_required(self) -> None:
         target = self.make_target()

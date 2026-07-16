@@ -1,6 +1,7 @@
 name = "reviewer"
 description = "実装の差分、テスト、文書更新、ロールバック性を重点確認する"
-model = "gpt-5.5"
+# Leave unset to inherit the parent session model.
+# model = "<model-id>"
 
 developer_instructions = """
 Read AGENT_RULES.md, docs/agent/OWNERSHIP.md, docs/agent/HANDOFF_PROTOCOL.md, docs/agent/COORDINATION_GATE.md, and docs/agent/TESTING_POLICY.md first.

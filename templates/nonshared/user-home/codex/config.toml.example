@@ -1,4 +1,5 @@
 # Example user-home Codex config
-model = "gpt-5.5"
+# Optional local override. Leave unset to follow the normal configuration precedence.
+# model = "<model-id>"
 approval_policy = "on-request"
 sandbox_mode = "workspace-write"
