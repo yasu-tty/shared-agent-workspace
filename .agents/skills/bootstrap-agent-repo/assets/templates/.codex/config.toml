@@ -3,10 +3,28 @@
 # Leave unset to inherit the next applicable Codex configuration layer.
 # model = "<model-id>"
 approval_policy = "on-request"
-sandbox_mode = "workspace-write"
+# Permission Profile replaces legacy sandbox_mode; rollback = restore
+# sandbox_mode = "workspace-write" and remove the permissions blocks below.
+# For this profile to apply, no loaded config layer (including the user-home
+# ~/.codex/config.toml) may set sandbox_mode: any loaded sandbox_mode selects
+# legacy sandbox behavior instead of default_permissions.
+# Do not add file-level filesystem rules: their semantics changed between
+# codex-cli 0.144.4 and 0.144.5. See docs/agent/SETUP.md for details.
+default_permissions = "agent-runtime"
 project_root_markers = [".git", ".hg", ".sl", "AGENT_RULES.md"]
 project_doc_fallback_filenames = ["AGENT_RULES.md"]
 project_doc_max_bytes = 65536
+
+[permissions.agent-runtime]
+extends = ":workspace"
+
+# Write access is limited to the repository-local coordination runtime;
+# .agents/runtime itself (including .gitignore and bootstrap-transactions/)
+# stays read-only. Both directories must pre-exist: the sandbox cannot
+# create them because the parent remains read-only.
+[permissions.agent-runtime.filesystem.":workspace_roots"]
+".agents/runtime/locks" = "write"
+".agents/runtime/agent-sessions" = "write"
 
 [features]
 multi_agent = true

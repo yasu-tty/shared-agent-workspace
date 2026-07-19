@@ -14,6 +14,7 @@ from agent_lock_bundle import (
     CODEX_FEATURE_CONFIG,
     CONFIG_PATHS,
     ensure_no_active_transaction,
+    path_safety_error,
     reconcile_agent_lock_bundle,
     recover_interrupted,
     rollback_transaction,
@@ -46,6 +47,20 @@ MANAGED_AGENT_LOCK_PATHS = {
 MANAGED_PLAN_REQUIRED_PATHS = {
     *(path.as_posix() for path in PLAN_REQUIRED_ASSETS),
 }
+
+# The agent-runtime permission profile grants sandbox writes only inside these
+# directories, and the sandbox cannot create them because the parent
+# .agents/runtime stays read-only; bootstrap must pre-create them so runtime
+# coordination works in fresh repositories.
+RUNTIME_DIR_PATHS = (
+    ".agents/runtime/locks",
+    ".agents/runtime/agent-sessions",
+)
+
+# Backups of overwritten files are written under this base before the runtime
+# guard runs, so it must be validated for symlink containment like the runtime
+# directories; a symlink here would copy prior files outside the target (RF-21).
+BACKUP_BASE_REL = ".agents/bootstrap-backups"
 
 
 @dataclass(frozen=True)
@@ -183,8 +198,14 @@ def build_plan(
     return plans
 
 
-def copy_file(plan: CopyPlan, *, backup_root: Path | None) -> None:
+def copy_file(plan: CopyPlan, *, backup_root: Path | None, target_dir: Path) -> None:
     if plan.action == "overwrite" and backup_root is not None:
+        # Re-validate the backup base at the sink so a symlink or non-directory
+        # swapped in after the preflight cannot redirect the backup outside the
+        # target or crash with NotADirectoryError mid-run (RF-21/RF-22).
+        backup_error = write_root_error(target_dir, Path(BACKUP_BASE_REL))
+        if backup_error is not None:
+            raise SystemExit(f"Refusing to write backup: {backup_error}")
         backup_path = backup_root / plan.rel
         backup_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(plan.target, backup_path)
@@ -193,17 +214,82 @@ def copy_file(plan: CopyPlan, *, backup_root: Path | None) -> None:
     shutil.copy2(plan.source, plan.target)
 
 
-def apply_plan(plans: list[CopyPlan], *, dry_run: bool, backup_root: Path | None) -> None:
+def apply_plan(plans: list[CopyPlan], *, dry_run: bool, backup_root: Path | None, target_dir: Path) -> None:
     if dry_run:
         return
 
     for plan in plans:
         if plan.action in {"create", "overwrite"}:
-            copy_file(plan, backup_root=backup_root)
+            copy_file(plan, backup_root=backup_root, target_dir=target_dir)
+
+
+def ensure_runtime_dirs(target_dir: Path, *, dry_run: bool) -> dict[str, list[str]]:
+    report: dict[str, list[str]] = {"created": [], "existing": [], "planned": [], "errors": []}
+    for rel in RUNTIME_DIR_PATHS:
+        # A symlinked component would let mkdir/is_dir act outside the selected
+        # target, so unsafe paths are rejected before acceptance and creation.
+        safety_error = path_safety_error(target_dir, Path(rel))
+        if safety_error is not None:
+            report["errors"].append(safety_error)
+            continue
+        path = target_dir / rel
+        if path.is_dir():
+            report["existing"].append(rel)
+            continue
+        if dry_run:
+            report["planned"].append(rel)
+            continue
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            report["created"].append(rel)
+        except OSError as error:
+            report["errors"].append(f"{rel}: {error}")
+    return report
+
+
+def write_root_error(target_dir: Path, rel: Path) -> str | None:
+    """Reject a write root that cannot be safely created into.
+
+    Combines the symlink/containment check with a directory-type check: an
+    existing component that is a regular file (not a directory) cannot be
+    traversed or `mkdir`-ed into and would raise `NotADirectoryError` mid-run,
+    so it must fail closed before any mutation. Missing components are allowed
+    because they are created later (RF-21/RF-22).
+    """
+    safety_error = path_safety_error(target_dir, rel)
+    if safety_error is not None:
+        return safety_error
+    current = target_dir / rel
+    while current != target_dir:
+        if current.exists() and not current.is_dir():
+            bad = current.relative_to(target_dir).as_posix()
+            return f"managed path component is not a directory: {bad}"
+        current = current.parent
+    return None
+
+
+def preflight_write_roots(target_dir: Path, *, backup_root: Path | None) -> list[str]:
+    """Validate every write root before any mutation.
+
+    Bootstrap copies/overwrites managed files and writes backups before the
+    runtime-directory guard runs, so an unsafe symlink or a non-directory
+    component at a runtime subtree or the backup base would only be caught
+    after mutation. This read-only preflight lets the command fail closed
+    before writing anything (RF-21/RF-22).
+    """
+    roots = list(RUNTIME_DIR_PATHS)
+    if backup_root is not None:
+        roots.append(BACKUP_BASE_REL)
+    errors: list[str] = []
+    for rel in roots:
+        error = write_root_error(target_dir, Path(rel))
+        if error is not None:
+            errors.append(error)
+    return errors
 
 
 def make_backup_root(target_dir: Path) -> Path:
-    base = target_dir / ".agents" / "bootstrap-backups"
+    base = target_dir / BACKUP_BASE_REL
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     candidate = base / stamp
     suffix = 1
@@ -369,9 +455,21 @@ def main() -> int:
     if args.force and args.backup:
         backup_root = make_backup_root(target_dir)
 
+    # Fail closed before any copy/overwrite/backup when a write root is unsafe,
+    # so an unsafe target cannot be partially mutated or have a backup written
+    # outside the selected target (RF-21).
+    preflight_errors = preflight_write_roots(target_dir, backup_root=backup_root)
+    if preflight_errors:
+        runtime_report = {"created": [], "existing": [], "planned": [], "errors": preflight_errors}
+        print("runtime_dirs=" + json.dumps(runtime_report, sort_keys=True))
+        print("done")
+        return 1
+
     mode = "DRY RUN" if args.dry_run else "APPLY"
     print_plan(plans, mode=mode, target_dir=target_dir, backup_root=backup_root)
-    apply_plan(plans, dry_run=args.dry_run, backup_root=backup_root)
+    apply_plan(plans, dry_run=args.dry_run, backup_root=backup_root, target_dir=target_dir)
+    runtime_report = ensure_runtime_dirs(target_dir, dry_run=args.dry_run)
+    print("runtime_dirs=" + json.dumps(runtime_report, sort_keys=True))
     bundle_report = None
     if bundle_agents:
         bundle_report = reconcile_agent_lock_bundle(
@@ -392,6 +490,8 @@ def main() -> int:
         )
         print("plan_required_bundle=" + json.dumps(plan_required_report, sort_keys=True))
     print("done")
+    if runtime_report["errors"]:
+        return 1
     if bundle_report and bundle_report["overall"] == "error":
         return 1
     if bundle_report and bundle_report["overall"] in {"partial", "blocked"}:

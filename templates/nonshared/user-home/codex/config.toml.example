@@ -2,4 +2,10 @@
 # Optional local override. Leave unset to follow the normal configuration precedence.
 # model = "<model-id>"
 approval_policy = "on-request"
-sandbox_mode = "workspace-write"
+# Legacy sandbox key, disabled by default. Per the official Codex manual, if
+# sandbox_mode appears in ANY loaded config file (including this user-home
+# file), Codex uses legacy sandbox settings instead of default_permissions.
+# Leaving it set here would therefore override the agent-runtime permission
+# profile in every repository this user works in. Uncomment it only when all
+# of your repositories still rely on legacy sandbox_mode.
+# sandbox_mode = "workspace-write"
