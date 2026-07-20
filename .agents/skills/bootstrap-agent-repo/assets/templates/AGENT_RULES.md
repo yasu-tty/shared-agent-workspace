@@ -19,6 +19,28 @@
 - 参照者、責務分担、変更許可、handoff、衝突防止は `docs/agent/OWNERSHIP.md`, `docs/agent/AGENT_ROLES.md`, `docs/agent/HANDOFF_PROTOCOL.md` に残す
 - plan 起票時の agent availability、execution mode、parallel execution、file ownership、locked files は `docs/agent/COORDINATION_GATE.md` に従い、実装前に確認・記録する
 
+## 2.1 継続対話の記録と再開
+
+次のいずれかに当てはまる対話は、**継続対話（continuity-critical interactive work）** として扱う。
+
+- user の回答、要件、review finding、判断が、後続の質問、推奨、実装、検証、選択を左右する
+- user が後日の再開、model 変更、handoff、保存を求めるなど、現在の context を越えた継続を期待している
+- intake、要件整理、review remediation、research synthesis、意思決定支援などの構造化された複数ターン workflow を開始する
+
+単発の説明や後続作業のない質問は、自動的に継続対話として記録しない。user が「保存不要」と指定した場合は、user content とその派生要約を記録せず、既存の承認済み workflow record には内容を含まない必要最小限の作業状態だけを残してよい。安全に保存できない内容も記録せず、必要なら同じく内容を含まない制約だけを残す。
+
+user が作業状態、metadata、または agent 管理下の一切の記録も残さないよう明示した場合は、continuity checkpoint を作成・更新せず、確実な resume / handoff はできないことを伝える。agent が管理できない platform / system log の抑止や削除は保証しない。
+
+継続対話では、次の実質的な質問、結論、実装、handoff、または model 変更の案内へ進む前に、以下を実施する。
+
+- 既存の source of truth を特定するか、狭く明示された保存先について user の承認を得る
+- repo 固有の data-handling policy に従い、raw transcript ではなく必要最小限の安全な要約を原則とする
+- checkpoint に record path、safe-record status、内容の source（user statement / agent hypothesis / external fact / unconfirmed）、completeness、last recorded input、last updated、未記録の制約、next resume point を残す
+- 要約が user の意味を実質的に変え得る場合は summary であることを示し、確定判断や後続事実として使う前に user の確認を得る
+- checkpoint が non-plan file の変更を必要とする場合は、書き込み前に `feature-planning` を使い、実行可能な plan を作成または更新する
+
+安全かつ承認済みの保存先がない場合は、保存先を作るか一時的な非記録相談として続けるかを user に確認する。会話履歴だけを durable な正本として扱ったり、保存していない内容を後で確実に再開できると主張したりしない。session resume、model 変更、handoff では checkpoint を先に読み、記録済み内容を再質問せず `next resume point` から再開する。
+
 ## 3. 計画が必須のケース
 
 ファイルを変更する作業では、最初の non-plan file 編集前に `plans/*.md` を作成または更新する。既存の active plan の scope 内であれば、その plan を更新してよい。

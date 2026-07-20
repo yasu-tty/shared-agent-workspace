@@ -19,6 +19,20 @@ metadata:
 
 既定で許可する例外は、read-only の調査、`plans/*.md` の作成または更新そのもの、ファイルを書き換えない検証コマンドだけである。docs-only、formatter、生成物更新、小さな1ファイル修正であっても、ファイルを書き換える場合は plan を作成または更新する。
 
+## Continuity assessment
+
+作業を read-only または一時的な会話として扱う前に、`AGENT_RULES.md` の継続対話（continuity-critical interactive work）に当たるかを確認する。user の回答、要件、review finding、判断が後続作業を左右する場合、現在の context を越えた再開・model 変更・handoff・保存が期待される場合、または構造化された複数ターン workflow を開始する場合は継続対話として扱う。
+
+継続対話では、次の実質的な質問、結論、実装、handoff、または model 変更の案内へ進む前に、以下を満たす。
+
+- 既存の source of truth を特定するか、狭く明示された record path について user の承認を得る
+- repo 固有の data-handling policy に従い、raw transcript ではなく必要最小限の安全な summary を原則とする
+- record path、safe-record status、source、completeness、last recorded input、last updated、unrecorded constraints、next resume point を checkpoint に残す
+- summary が user の意味を実質的に変え得る場合は、確定判断や後続事実として使う前に user の確認を得る
+- non-plan file への checkpoint 書き込みが必要なら、書き込み前にこの skill で実行可能な plan を作成または更新する
+
+安全かつ承認済みの保存先がなければ、保存先を作るか一時的な非記録相談として続けるかを user に確認する。user が「保存不要」と指定した場合は、user content とその派生 summary を記録せず、既存の承認済み workflow record には内容を含まない必要最小限の作業状態だけを残してよい。安全に保存できない内容も記録せず、必要なら同じく内容を含まない制約だけを残す。user が作業状態、metadata、または agent 管理下の一切の記録も残さないよう明示した場合は checkpoint を作成・更新せず、確実な resume / handoff はできないことを伝える。agent が管理できない platform / system log の抑止や削除は保証しない。
+
 ## Rehydration trigger
 
 この skill は plan 作成だけでなく、workflow rehydration の主要入口として使う。
@@ -56,6 +70,9 @@ metadata:
 - validation results
 - handoff checkpoint
 - last updated information
+- continuity record path / safe-record status
+- last recorded input / completeness / source
+- unrecorded constraints / next resume point
 
 復元後、現在の trigger に必要な reference だけを読む。新規 plan 作成、material plan update、ownership/routing 判断、handoff、validation 判断では、該当する canonical reference を読む。
 
@@ -76,6 +93,8 @@ review feedback / review result を受け取る、または対象 plan のレビ
 記録先は、plan の `Review findings`、`Work file activity`、`Progress log`、`Validation`、`Routing and execution` の `Handoff checkpoint` field のうち、既存 plan が持つ section / field に合わせる。section がない場合は、`Progress log` と `Work file activity` に最低限の内容を残す。
 
 ## Procedure
+
+Procedure gate: step 1 の前に Continuity assessment を行う。継続対話で checkpoint が必要な場合は、次の実質的な workflow step より先に安全な保存先と記録状態を確定する。
 
 1. `AGENT_RULES.md` を読む
 2. active plan または checkpoint がある場合は、State recovery pass を先に行う
@@ -133,6 +152,7 @@ review feedback / review result を受け取る、または対象 plan のレビ
 - conflict risk を評価する
 - scope expansion が必要になった場合の報告方法を書く
 - test command と rollback notes を書く
+- 継続対話では record path、safe-record status、source、completeness、last recorded input、unrecorded constraints、next resume point を復元可能な checkpoint に残す
 
 ## Coordination template
 
