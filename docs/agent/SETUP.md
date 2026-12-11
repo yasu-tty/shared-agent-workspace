@@ -35,6 +35,32 @@
 - `.claude/settings.local.json.example` は個人用として使う
 - `.claude/rules/` と `.claude/agents/` を必要に応じて調整する
 
+### agent-lock v5 の導入・更新・受入
+
+v5では両agentのBash claim bridgeが現在のhook identityを補完する。native環境変数の特定versionは必須としないが、全旧版への互換性を保証しない。CodexはPreToolUseのallow付きupdatedInput、ClaudeはpermissionDecisionなしのupdatedInputを返す。対象runtime/version/surfaceで入力変更、拒否通知、編集guardとの連携とplatform permission保持を実機確認する。Codexの入力変更に必要なallowをPermissionRequestの自動承認と混同しない。必要能力がなければ更新を止めて旧構成を保持し、権限設定の緩和や環境fallbackで代用しない。
+
+1. 業務claim/編集を停止し、自所有claimを通常releaseする。他ownerが作業中なら調整完了まで更新しない。新docsの省略例を先行運用しない。
+2. 原本/template/testsを揃え、隔離fixtureで両runtimeの能力・自己編集・相互deny・自律復旧を確認する。両agentの実効hook sourceとtrust/permissionを手動inventoryする。Claudeはproject-localの `.claude/settings.local.json`、userの `~/.claude/settings.json`（設定directoryを変更している場合は実際の場所）、managed settings、`--settings` 等で追加した設定、pluginを含める。Codexもuser/global/plugin等の実効sourceを確認する。BashだけでなくSessionStart/Edit等から共有CLI・hook scriptを参照していないかを確認する。別rewriterの順序に依存した動作を保証しない。
+   bundleの自動判定はreportに示すproject-owned sourceに限定され、Claude local/user等の不存在・互換性を証明しない。共有scriptの参照が見つかった場合は関係agentを停止し、実効hookと更新後assetの組合せを確認してから再開する。非共有設定を自動でshared設定へ移したり、両agentを選ぶだけで全sourceが更新済みと見なしたりしない。
+3. 導入先dry-runとbackupを確認する。両agentが既設なら両方を選択する。未選択の既設/不明なconsumerが使う共有assetを変更する場合は、その設定が現行templateと一致していてもmanual_requiredで適用前に停止する。設定の一致は共有プログラムの不変を意味しない。共有assetの変更を伴わない設定だけの更新・変更なしの再実行はこの保護で止めない。未知/競合するBash group（空/all/regex等を含む）やcustom/disabled等の既存保護は維持する。他hookを削除して自動適用を通さない。
+   Claude-onlyでは、Codexのhooks.jsonがなく、config.tomlもTOML解析でhook参照なしと確認できればCodex一般設定を保持して進める。features.hooks=falseだけの設定も変更せず、Codex hookを新設しない。inline hook・symlink・読取/解析不能・TOML parser不在はmanual_requiredを維持する。この不存在判定にはPython 3.11以降の標準tomllibを使用し、それ以前へ必須依存を追加しない。user/global/pluginの手動inventoryは別途必要。
+4. 停止中に共通規則・docsを意味統合し、bundle transactionを適用する。bundleはcustom docsや外部hookを自動統合/検証しない。v4の既知assetとgroupを更新し、Claude-onlyにもclaim bridgeを配置する。Claudeの新Bash groupは既存groupと同じpython3 + args形式を使い、script pathを1引数として渡す。
+   bootstrapは選択したagent-lock bundleの事前判定がblocked/partial/errorなら、通常文書・self-skillのcopy、backup、runtime作成、installed state更新、bundle適用へ進まず停止する。forceや文書欠落の場合も同じで、無関係なtemplateの更新も保留する。blocked/partialはexit 2、errorはexit 1。既存installed stateは保持されるため、古いcomplete記録を今回の更新成功と解釈せず、終了コードとbundle reportを確認する。報告された原因を解消してdry-runから再実行する。両agent既設なら両方を選択するが、custom/disabled/未知hook等は選択変更だけで解消したと扱わない。
+   dry-runは書込みなしで予定と停止理由を表示する。--agent-lock-hooks noneではagent-lock管理ファイルを通常copyから除外し、bundleの事前判定・適用を省略する。docs/agent配下の文書だけに限定する例は--agent-lock-hooks none --include 'docs/agent/*'。ルート共通規則も意味統合する場合は--agent-lock-hooks none --include AGENT_RULES.md --include 'docs/agent/*'とする。先にdry-runと差分を確認し、独自規則は手動統合する。none実適用でAGENT_RULES/COORDINATION_GATE/SETUPを新設・上書きする場合はagent-lock bundle未更新・互換未検証の注意を1回表示する。これは実不一致の検出ではなく、dry-run/変更なしでは表示しない。noneの限定配布はこの事前停止の対象外で、文書と既存hookの意味統合・業務再開前の整合確認は引き続き必要。共通規則を含む例や注意の有無だけで整合済みと判断しない。事前判定成功後のI/O失敗・環境変化まで一括rollbackする仕組みではないため、途中失敗は業務停止を維持して実ファイル・report・stateを照合する。旧bootstrapで文書だけ新版になった場合、取得済みbackupまたは既知の旧版/VCSから文書を復元するか、hookと文書の対応が確認できる更新を完了する。文書backupは--force --backupを指定した場合だけ作られ、bundle transactionのrollbackだけでは通常文書を復元しない。
+5. restart/reload・変更hookのtrust確認後、次の取得しないprobeを行う。業務再開はdocs・実効hook・確認済み構成が一致してから。
+
+**取得しないprobe:** Codexはtool workdirをrepo rootに設定する。Claude Codeはrepo rootから起動しproject hookを読み込んだsessionで行う（Bashのworkdir引数は要求しない）。両方とも確認済みのliteralなcanonical absolute CLIを使い、cdを前置せず、`<root>/scripts/agent-lock claim --actor= --session-id=` を単独実行する。`--path`は付けない。H1のhookが `claim_identity_invalid` として実行前拒否したことを確認する。単なるexit 2は合格ではない（hook不在でもCLIはpath欠落のusageエラーとなり、取得しない）。無応答・usageエラー・確認不能なら業務claim/編集を止めて設定を診断する。実ID/tokenをprobeや共有記録に含めない。
+
+Claudeのabsolute入口は、正しいproject hookが既に起動しpayload cwdが有効な絶対pathである場合、現在のcwdがsubdir等でもbridgeが処理できる。absolute CLIを使うだけでproject hookの読込を保証するものではない。拒否後は通知のabsolute CLIで単独claimに組み替え、Codexだけroot workdirを指定する。両方ともcd前置をせず、role/path/planとCLI設置repo基準を保つ。
+
+新session、子agent、runtime/surface切替、bundle/settings変更後にもprobeを実施する。これは拒否経路の生存確認だけで、補完・guard・将来の全callの無故障を証明しない。子の確認を親sessionの結果やenv注入testで代用しない。
+
+実機受入では、両agentの通常取得→自己編集→release、同種別sessionと相互deny、親envを保持した両方向の子起動・handoff、複合/動的/誤identity拒否→人の手直しなしの分割復旧→元作業完了、失敗cleanup、結果不明停止、resume/compactを確認する。拒否から取得成功まで編集試行0件・diff不変を観測する。主要な復旧/handoff/lifecycleケースは構成別3回、1回でも失敗なら不合格とし、設計/通知を修正してから再検証する。unit testを実agentの行動保証と扱わない。未試験の旧版/子起動/surfaceは未検証として残す。
+
+障害試験は、JSON/対象payload欠落・claim解析失敗・bridge内部例外による拒否と、Python不在/未trust/外側hook未起動/timeoutを分ける。後者はbridge自身が止められずruntimeが続行する可能性がある。前者は入力不明時に無関係Bashも止まり得る。通常Bashのfast pathにもPython起動費用があるためclaim/nonclaimのwall timeを現行構成と比較し、測定分布を残す。
+
+rollbackも業務停止中に行う。所有claimのcleanup後にtransactionのbackupからbundleを復旧し、docsも対応する旧手順へ戻す。restart/reload/trustと旧構成の動作を確認してから再開する。docsだけの復元、他者lock削除、hook無効化による作業続行をrollback成功と扱わない。transactionコマンドは後述の復旧節を参照する。
+
 ### MCP
 - `.mcp.json.example` を必要な範囲だけ `.mcp.json` にコピーする
 
@@ -60,7 +86,7 @@ python3 .agents/skills/bootstrap-agent-repo/scripts/bootstrap.py --target . --dr
 python3 .agents/skills/bootstrap-agent-repo/scripts/bootstrap.py --target . --yes
 ```
 
-既定では Codex と Claude Code の managed `agent-lock` bundle をreconcileする。片方だけを対象にする場合は `--agent-lock-hooks codex` または `--agent-lock-hooks claude-code`、hook bundleを扱わない限定作業では `--agent-lock-hooks none` を指定する。
+既定では Codex と Claude Code の managed `agent-lock` bundle をreconcileする。片方だけを対象にする場合は `--agent-lock-hooks codex` または `--agent-lock-hooks claude-code`、hook bundleを扱わない限定作業では `--agent-lock-hooks none` を指定する。 noneはrootの.codex/hooks.json・.codex/config.toml・.claude/settings.jsonと、scripts/agent-lock・agent_lock.py・capture/guard/claim bridgeを新設/更新しない。forceやincludeでもこの除外は解除しない。従来noneでこれらを通常配布していた用途には影響するため、CLI/設定の標準導入・更新には対象agentを選択する。noneでも他のtemplate、self-skill内の将来配布用template、runtime directoryやpartial stateは配置され得る。別途--plan-required-hooksを明示した場合は、そのbundleがClaude共有settingsを統合する。
 
 Claude Code の plan-required guard は既定では有効化しない。導入する場合は、まず `warning-only` で警告だけを出し、fixture と実運用確認後に必要なら `enforce` を明示する。
 
@@ -71,7 +97,7 @@ python3 .agents/skills/bootstrap-agent-repo/scripts/bootstrap.py --target . --ag
 
 `plan-required` と `agent-lock` を両方有効にした場合、Claude Code の `PreToolUse` では `plan_required_guard.py` が `agent_lock_guard.py` より先に評価される。これにより、未計画の編集は path claim conflict より前に plan-required の理由で警告または拒否される。
 
-両方を有効にした構成では、`Edit` / `Write` / `MultiEdit` の symlink-resolved `/tmp` target は plan-required の PLAN coverage と agent-lock の claim conflict の両方を通過した場合だけ後段の platform permission 判定へ進む。agent-lock に claim がない場合と同一 session の claim は許可し、他 session の active / stale / suspicious claim は拒否する。`/tmp` 以外の repository-external structured edit は引き続き拒否する。
+両方を有効にした構成では、`Edit` / `Write` / `MultiEdit` のうち、symlink解決後にlegacy `/tmp`またはprocess開始時のcanonical `tempfile.gettempdir()`配下となるtargetは、plan-requiredのPLAN coverageとagent-lockのclaim conflictの両方を通過した場合だけ後段のplatform permission判定へ進む。agent-lockにclaimがない場合と同一sessionのclaimは許可し、他sessionのactive / stale / suspicious claimは拒否する。これらのsupported temporary root外にあるrepository-external structured editは引き続き拒否する。
 
 既存ファイルをテンプレートで更新する場合だけ、差分確認後に以下を使う。
 
@@ -135,14 +161,14 @@ scripts/agent-lock list --pretty
 human maintainer は owner、path、timestamp、registry location、parse error、stale / malformed evidence を確認し、必要な場合だけ明示承認のうえで手動修復または削除する。
 hook bridge / parser / registry behavior が壊れている場合は、opt-in の hook 設定を無効化または戻し、既存の advisory `claim` / `release` CLI を残したまま復旧する。
 
-agent-lock の claim registry は repository-local であり、`/tmp` claim も同じ repo の参加者だけを調整する。別 repository や未捕捉 process に対する machine-wide exclusion ではなく、実際の書き込み可否は Codex / Claude Code / OS の platform permission が決める。`/tmp` は共有 scratch 領域になり得るため、秘密情報や共有不可データを置かず、避けられない場合も project のデータ取扱方針と restrictive file mode に従う。
+agent-lock の claim registry は repository-local であり、temporary-root claimも同じrepoの参加者だけを調整する。別repositoryや未捕捉processに対するmachine-wide exclusionではなく、実際の書き込み可否はCodex / Claude Code / OSのplatform permissionが決める。legacy `/tmp`と実行環境の通常一時領域はいずれも共有scratch領域になり得るため、秘密情報や共有不可データを置かず、避けられない場合もprojectのデータ取扱方針とrestrictive file modeに従う。
 
-version 2 record は `repo` / `tmp` namespace を明示し、legacy version 1 record は `repo` として読み取る。version 2以前の CLI へ downgrade する前に `scripts/agent-lock list` と `diagnose` で `tmp` claim を確認し、自分が所有する claim を current CLI で release する。他 owner、stale、suspicious な `tmp` claim が残る場合は自動削除せず、human resolution まで downgrade を停止する。
+legacy version 1 recordは`repo`として読み取る。version 2 recordは`repo`またはlegacy `/tmp`の`tmp` namespaceを明示し、従来hashを維持する。legacy `/tmp`外の通常一時領域ではversion 3 recordがcanonical `namespace_root`を自己記述し、rootをhashへ含める。version 3を解釈できないCLIへdowngradeする前に`scripts/agent-lock list`と`diagnose`でclaimを確認する。作成processと現在processの一時rootが異なるowned transactionは、current CLIの`scripts/agent-lock release --token <token>`でidentity-consistentな全claimを事前検査してから回収する。tokenはPLANや共有logへ記録しない。他owner、token不明、stale、identity不整合、release失敗が残る場合は自動削除せず、human resolutionまでdowngradeを停止する。
 
 ## 8. plan-required guard の復旧
 
 `plan-required guard` は Claude Code の標準編集 tool call に対する project-local の事前確認であり、filesystem 全体の強制ではない。Bash 書き込み、未捕捉 tool、repo root より深いディレクトリから起動して `.claude/settings.json` が読み込まれない場合は first slice の対象外である。
 
-guard が `plan_required_missing`, `target_not_planned`, `plan_not_executable`, `ambiguous_plan_match`, `target_locked`, `invalid_target_path`, `invalid_hook_input`, `plan_scan_failed` などで警告または拒否した場合、まず該当 `plans/*.md` に実行可能な routing、blocking decision がない状態、対象 file の planned ownership を記録する。`/tmp` 配下の scratch file も structured edit では編集として扱い、無条件には許可しない。必要な場合は symlink 解決後の absolute path を PLAN の `Planned files` または `File ownership claims` に明示する。`/tmp` 以外の repository-external target は first slice の coverage 外として拒否する。
+guard が `plan_required_missing`, `target_not_planned`, `plan_not_executable`, `ambiguous_plan_match`, `target_locked`, `invalid_target_path`, `invalid_hook_input`, `plan_scan_failed` などで警告または拒否した場合、まず該当 `plans/*.md` に実行可能な routing、blocking decision がない状態、対象 file の planned ownership を記録する。legacy `/tmp`またはprocessのcanonical通常一時領域配下のscratch fileもstructured editでは編集として扱い、無条件には許可しない。必要な場合はsymlink解決後のabsolute pathをPLANの`Planned files`または`File ownership claims`に明示する。supported temporary root外のrepository-external targetはcoverage外として拒否する。
 
 誤検知や運用障害がある場合は、`warning-only` に戻すか、bootstrap を `--plan-required-hooks none` のまま使って active `.claude/settings.json` から plan-required の managed group を手動で外す。hard-block coverage を主張する前に、plan file 編集が許可され、未計画 non-plan 編集が拒否され、実行可能 PLAN に明示された対象だけが許可されることを確認する。

@@ -14,6 +14,8 @@ Codex と Claude Code のどちらも、案件に応じて計画、実装、レ�
 - Claude Code `plan-required` guard による未計画編集の制御
 - project-owned file、非共有設定、runtime data の分離
 - bootstrap backup、rollback、root / template sync の支援
+- Git履歴に依存しない公開release manifestと導入状態の追跡
+- 完全適用後の読み取り専用自己チェックと、旧テストの手動移行を促す注意情報
 
 ## 正本文書
 
@@ -99,6 +101,12 @@ python3 .agents/skills/bootstrap-agent-repo/scripts/bootstrap.py \
 
 再適用後は `.agents/bootstrap-backups/<timestamp>/` と更新後のファイルを比較します。
 
+bootstrap は `distribution_state` report で、候補releaseと導入状態を表示します。状態ファイルがない旧環境は `legacy-unknown` であり、最新版とはみなしません。全管理対象を正常に適用できた場合だけ `.agents/shared-agent-workspace-install.json` に `complete` を記録し、一部適用や実際に処理するrollback/recoveryは `partial` / `invalidated` として扱います。完了済みtransactionの再rollbackはinstalled stateを変更せず、解釈不能な既存stateは上書きせずfail closedを維持します。
+
+公開releaseは `.agents/skills/bootstrap-agent-repo/distribution.json` を正本とし、Git commit ID、skill metadata version、bundle versionはworkspace更新判定に使用しません。
+
+完全適用後は `python3 .agents/skills/bootstrap-agent-repo/scripts/self_check.py --target .` で管理対象の状態と一時ルート契約を読み取り専用で検証します。JSON の `managed_validation` が合否、`adopter_test_advisories` が旧テンプレート由来かもしれないテスト名の注意情報です。名前が一致しても自動削除・上書きはせず、内容を手動で比較してください。詳細は [利用手順](.agents/skills/bootstrap-agent-repo/references/USAGE.md) を参照してください。
+
 ## Claude Code plan-required guard
 
 Claude Code の `plan-required` guard は opt-in です。
@@ -151,6 +159,8 @@ repository 固有コンテキストやデータ取扱方針は `docs/agent/PROJE
 
 詳細は `docs/agent/COMPONENT_INVENTORY.md` を参照してください。
 
+この repository の保守では、[PLAN整合性の手動チェック](docs/agent/PLAN_CONSISTENCY_CHECKS.md)で記録漏れを確認できます。読み取り専用の補助ツールで、bootstrapの配布対象には含まれません。
+
 ## Project-owned file
 
 次のファイルは導入先 repository が管理します。
@@ -170,6 +180,7 @@ root `README.md` は bootstrap の配布対象外です。
 - source tree 内の symlink はコピーしない
 - user-home config や trust record は自動変更しない
 - runtime lock や session record は共有対象にしない
+- `.agents/shared-agent-workspace-install.json` は秘密情報やGit provenanceを含まない公開互換metadataとして導入先でtrack/shareする
 - agent は他者の runtime lock を独断で削除しない
 - guard の誤検知や運用障害時は、詳細文書に従って opt-in 設定を戻す
 

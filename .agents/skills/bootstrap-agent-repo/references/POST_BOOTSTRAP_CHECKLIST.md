@@ -14,10 +14,10 @@
 - [ ] Codex の `agent-lock` guard hook を hard block とみなす前に、claim-free fixture が allow され、claim-conflict fixture が deny されて対象 file が未変更であることを確認した
 - [ ] bootstrap の `agent_lock_bundle` reportでClaude Codeが意図したreconcile結果であり、managed policyがproject hooksをblockしていないことを確認した
 - [ ] Claude Code はリポジトリ直下から起動し、`docs/` などリポジトリ直下より深いディレクトリから起動した場合はrootの`.claude/settings.json`が読み込まれず、SessionStartと編集前確認が動作しない可能性があることを運用者へ明示した
-- [ ] Claude Code の `SessionStart` capture / environment exportと`PreToolUse(Edit|Write|MultiEdit)` guardが意図したprojectで動作し、repo / symlink-resolved `/tmp` のno-claim allow、same-session allow、other-session conflict denyを確認した
-- [ ] `/tmp` claim はrepository-local coordinationであってmachine-wide lockではなく、platform permissionが書き込み可否を決め、秘密情報や共有不可データを`/tmp`へ置かないことを運用者へ明示した
-- [ ] 古いagent-lock bundleへdowngradeする場合は、current CLIで`tmp` claimをlist / diagnoseし、owned claimだけをreleaseし、other-owner / stale / suspicious claimが残るときはhuman resolutionまで停止する手順を確認した
-- [ ] Claude Code の plan-required guard を使う場合は `--plan-required-hooks claude-code --plan-required-mode warning-only` から導入し、bootstrap の `plan_required_bundle` report が `created`, `merged`, `already_configured` のいずれかであることを確認した
+- [ ] Claude Code の `SessionStart` capture / environment exportと`PreToolUse(Edit|Write|MultiEdit)` guardが意図したprojectで動作し、repo / symlink-resolved legacy `/tmp` / processのcanonical通常一時領域についてno-claim allow、same-session allow、other-session conflict denyを確認した
+- [ ] temporary-root claimはrepository-local coordinationであってmachine-wide lockではなく、platform permissionが書き込み可否を決め、秘密情報や共有不可データをlegacy `/tmp`や通常一時領域へ置かないことを運用者へ明示した
+- [ ] version 3を解釈できない古いagent-lock bundleへdowngradeする場合は、current CLIでclaimをlist / diagnoseし、必要ならowned tokenによるpathなしreleaseを行い、tokenをPLAN / shared logへ記録せず、other-owner / unknown-token / stale / identity-inconsistent / release-failed claimが残るときはhuman resolutionまで停止する手順を確認した
+- [ ] Claude Code の plan-required guard を使う場合は `--plan-required-hooks claude-code --plan-required-mode warning-only` から導入し、bootstrap の `plan_required_bundle` report が `created`, `upgraded`, `merged`, `already_configured` のいずれかであることを確認した
 - [ ] `plan-required` を hard block とみなす前に、`plans/*.md` 編集が許可され、未計画 non-plan 編集が警告または拒否され、実行可能 PLAN に明示された target だけが許可されることを確認した
 - [ ] `plan-required` は Bash 書き込み、未捕捉 tool、repo root より深いディレクトリ起動で読み込まれない `.claude/settings.json` までは保護しないことを運用者へ明示した
 - [ ] `.claude/settings.local.json.example` は個人設定として扱い、共有しない方針を確認した
@@ -29,6 +29,11 @@
 - [ ] 不要な adapter や skill を削除または簡略化した
 - [ ] 最初の案件 plan を `plans/` に作成した
 - [ ] `python3 .agents/skills/bootstrap-agent-repo/scripts/bootstrap.py --target . --dry-run` が期待通り `identical`, `preserve`, または意図した差分だけを示し、root `README.md` を create / overwrite 対象に含めていない
+- [ ] `distribution_state` report の candidate release、installed status、relation、partial reason を確認した
+- [ ] 完全適用後は `.agents/shared-agent-workspace-install.json` が `complete` であり、track/share対象の公開互換metadataだけを含むことを確認した
+- [ ] `python3 .agents/skills/bootstrap-agent-repo/scripts/self_check.py --target .` の `managed_validation.status` が `pass` であり、`adopter_test_advisories` は別途手動比較した。名前一致だけで adopter-owned test を削除・上書きしていない
+- [ ] `partial` / `invalidated` / `legacy-unknown` / `incompatible` を `current` と読み替えていない
+- [ ] bootstrap は `.agents/**` を書ける execution context で実行し、read-only agent runtime 内だけで適用完了を主張していない
 - [ ] 既存 repo に `--force --backup --yes` で再適用した場合は、`.agents/bootstrap-backups/<timestamp>/` と更新後ファイルを比較し、repo 固有情報が消えていないことを確認した
 - [ ] 再適用後も repo 固有コンテキストは `docs/agent/PROJECT_CONTEXT.md` に集約されていることを確認した
 - [ ] `python3 .agents/skills/bootstrap-agent-repo/scripts/bootstrap.py --target . --check-root-sync` の結果を確認し、`PROJECT_OWNED_DIFF docs/agent/PROJECT_CONTEXT.md` 以外の `DIFF` は template repo のメンテナンス対象として扱った。`FORBIDDEN_TEMPLATE README.md` が出た場合は `assets/templates/README.md` を削除した

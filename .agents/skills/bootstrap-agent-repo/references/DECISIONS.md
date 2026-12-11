@@ -57,3 +57,14 @@
 - `preserve` は project-owned file が意図通り保持されたことを示す
 - 共有できる規約や plan は共通コアに戻す
 - 個人差分、権限が強い設定、環境依存の設定は nonshared sample に留める
+
+## Distribution release and installed state
+
+- workspace release の正本は `distribution.json` とする
+- `release_version` は public distributed content が変わるたびに増加させ、Git provenance から生成しない
+- `validation_contract_version` は self-check の解釈または必須 fixture が変わる場合だけ増加させる
+- `SKILL.md` metadata、agent-lock bundle version、report version は component/schema version であり、workspace update 判定には使わない
+- installed state は `complete`, `partial`, `invalidated` を区別し、状態不明の旧環境は `legacy-unknown` とする
+- adopter-owned tests は bootstrap で上書きしない
+- downgrade は明示指定なしでは拒否し、解釈不能な state は fail closed とする
+- installed state は公開互換metadataだけを含むため、導入先でtrack/shareする

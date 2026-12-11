@@ -11,6 +11,7 @@ import os
 import secrets
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -20,7 +21,11 @@ DEFAULT_STALE_SECONDS = 3600
 TOKEN_PREFIX = "claim_"
 SCRIPT_PATH = Path(__file__).resolve()
 REPO_ROOT = SCRIPT_PATH.parent.parent.resolve()
+# Keep the legacy /tmp namespace for compatibility while also accepting the
+# canonical temporary root selected by this process at startup.
 TMP_ROOT = Path("/tmp").resolve()
+PROCESS_TMP_ROOT = Path(tempfile.gettempdir()).resolve()
+SUPPORTED_TMP_ROOTS = tuple(dict.fromkeys((TMP_ROOT, PROCESS_TMP_ROOT)))
 LOCK_ROOT = REPO_ROOT / ".agents" / "runtime" / "locks"
 REQUIRED_OWNER_FIELDS = {
     "version",
@@ -91,6 +96,16 @@ def path_display(path: str) -> str:
         return str(path)
 
 
+def supported_tmp_root(path: Path) -> Path | None:
+    for root in SUPPORTED_TMP_ROOTS:
+        try:
+            path.relative_to(root)
+        except ValueError:
+            continue
+        return root
+    return None
+
+
 def canonicalize_path(path: str) -> CanonicalPath:
     raw = Path(path).expanduser()
     if not raw.is_absolute():
@@ -102,9 +117,7 @@ def canonicalize_path(path: str) -> CanonicalPath:
     try:
         normalized = absolute.relative_to(REPO_ROOT).as_posix()
     except ValueError:
-        try:
-            absolute.relative_to(TMP_ROOT)
-        except ValueError:
+        if supported_tmp_root(absolute) is None:
             raise PathPolicyError(f"path_outside_supported_namespaces: {path_display(path)}")
         normalized = absolute.as_posix()
         return CanonicalPath("tmp", normalized, normalized)
@@ -118,19 +131,42 @@ def normalize_path(path: str) -> tuple[str, str]:
 
 
 def paths_overlap(left: str, right: str, *, namespace: str = "repo") -> bool:
-    root = "." if namespace == "repo" else TMP_ROOT.as_posix()
-    if left == root or right == root:
+    if namespace == "repo" and (left == "." or right == "."):
         return True
     return left == right or left.startswith(f"{right}/") or right.startswith(f"{left}/")
 
 
-def path_hash(normalized_path: str, *, namespace: str = "repo") -> str:
-    hash_input = normalized_path if namespace == "repo" else f"{namespace}\0{normalized_path}"
+def path_hash(normalized_path: str, *, namespace: str = "repo", namespace_root: str | None = None) -> str:
+    if namespace == "repo":
+        hash_input = normalized_path
+    elif namespace_root is None:
+        hash_input = f"{namespace}\0{normalized_path}"
+    else:
+        hash_input = f"{namespace}\0{namespace_root}\0{normalized_path}"
     return hashlib.sha256(hash_input.encode("utf-8")).hexdigest()
 
 
-def lock_dir_for(normalized_path: str, *, namespace: str = "repo") -> Path:
-    return LOCK_ROOT / f"{path_hash(normalized_path, namespace=namespace)}.lock"
+def lock_dir_for(
+    normalized_path: str,
+    *,
+    namespace: str = "repo",
+    namespace_root: str | None = None,
+) -> Path:
+    return LOCK_ROOT / f"{path_hash(normalized_path, namespace=namespace, namespace_root=namespace_root)}.lock"
+
+
+def identity_namespace_root(identity: CanonicalPath) -> str | None:
+    if identity.namespace != "tmp":
+        return None
+    candidate = Path(identity.normalized_path)
+    try:
+        candidate.relative_to(TMP_ROOT)
+    except ValueError:
+        root = supported_tmp_root(candidate)
+        if root is None:
+            raise PathPolicyError(f"path_outside_supported_namespaces: {identity.display}")
+        return root.as_posix()
+    return None
 
 
 def owner_path(lock_dir: Path) -> Path:
@@ -167,7 +203,7 @@ def lock_dir_mtime(lock_dir: Path) -> dt.datetime | None:
 
 
 def is_supported_record_version(value: Any) -> bool:
-    return type(value) is int and value in {1, 2}
+    return type(value) is int and value in {1, 2, 3}
 
 
 def owner_identity_consistent(data: dict[str, Any], lock_dir: Path) -> bool:
@@ -179,7 +215,7 @@ def owner_identity_consistent(data: dict[str, Any], lock_dir: Path) -> bool:
         if declared_namespace is not None:
             return False
         namespace = "repo"
-    elif version == 2:
+    elif version in {2, 3}:
         if declared_namespace not in {"repo", "tmp"}:
             return False
         namespace = declared_namespace
@@ -193,17 +229,47 @@ def owner_identity_consistent(data: dict[str, Any], lock_dir: Path) -> bool:
     if candidate.as_posix() != normalized or ".." in candidate.parts:
         return False
     if namespace == "repo":
+        if version == 3:
+            return False
         if candidate.is_absolute():
             return False
-    else:
+    elif version == 2:
         if not candidate.is_absolute():
             return False
         try:
             candidate.relative_to(TMP_ROOT)
         except ValueError:
             return False
+    else:
+        if namespace != "tmp" or not candidate.is_absolute():
+            return False
+        namespace_root = data.get("namespace_root")
+        if not isinstance(namespace_root, str) or not namespace_root:
+            return False
+        declared_root = Path(namespace_root)
+        if (
+            not declared_root.is_absolute()
+            or declared_root.as_posix() != namespace_root
+            or ".." in declared_root.parts
+            or declared_root.resolve(strict=False) != declared_root
+        ):
+            return False
+        try:
+            candidate.relative_to(TMP_ROOT)
+        except ValueError:
+            pass
+        else:
+            return False
+        try:
+            candidate.relative_to(declared_root)
+        except ValueError:
+            return False
 
-    expected_hash = path_hash(normalized, namespace=namespace)
+    expected_hash = path_hash(
+        normalized,
+        namespace=namespace,
+        namespace_root=data.get("namespace_root") if version == 3 else None,
+    )
     lock_hash = lock_dir.name.removesuffix(".lock") if lock_dir.name.endswith(".lock") else ""
     return data.get("hash") == expected_hash and lock_hash == expected_hash
 
@@ -219,6 +285,8 @@ def lock_record(lock_dir: Path, *, now: dt.datetime | None = None) -> dict[str, 
         version = data.get("version")
         if (not is_supported_record_version(version) or version != 1) and "namespace" not in data:
             missing_required_fields.append("namespace")
+        if version == 3 and "namespace_root" not in data:
+            missing_required_fields.append("namespace_root")
     namespace = data.get("namespace", "repo") if data else None
     invalid_namespace = namespace not in {"repo", "tmp"} if namespace is not None else False
     identity_consistent = bool(data) and not invalid_owner and owner_identity_consistent(data, lock_dir)
@@ -262,7 +330,9 @@ def lock_record(lock_dir: Path, *, now: dt.datetime | None = None) -> dict[str, 
     suspicious = suspicious_reason is not None
     return {
         "path": display,
+        "version": data.get("version"),
         "namespace": namespace,
+        "namespace_root": data.get("namespace_root"),
         "normalized_path": normalized,
         "hash": lock_dir.name.removesuffix(".lock"),
         "lock_dir": display_repo_path(lock_dir),
@@ -303,7 +373,12 @@ def claim_one(
     identity = canonicalize_path(path)
     normalized = identity.normalized_path
     display = identity.display
-    lock_dir = lock_dir_for(normalized, namespace=identity.namespace)
+    namespace_root = identity_namespace_root(identity)
+    lock_dir = lock_dir_for(
+        normalized,
+        namespace=identity.namespace,
+        namespace_root=namespace_root,
+    )
     LOCK_ROOT.mkdir(parents=True, exist_ok=True)
     try:
         lock_dir.mkdir()
@@ -312,12 +387,15 @@ def claim_one(
         raise LockError(json.dumps(existing, sort_keys=True))
 
     now = format_time(utc_now())
+    record_version = 2
+    if namespace_root is not None:
+        record_version = 3
     record = {
-        "version": 2,
+        "version": record_version,
         "path": display,
         "namespace": identity.namespace,
         "normalized_path": normalized,
-        "hash": path_hash(normalized, namespace=identity.namespace),
+        "hash": path_hash(normalized, namespace=identity.namespace, namespace_root=namespace_root),
         "token": token,
         "actor": actor,
         "plan": plan,
@@ -327,6 +405,8 @@ def claim_one(
         "stale_after_seconds": stale_after_seconds,
         "pid": os.getpid(),
     }
+    if namespace_root is not None:
+        record["namespace_root"] = namespace_root
     if session_id:
         record["session_id"] = session_id
     if role:
@@ -352,30 +432,93 @@ def claim_one(
     }
 
 
+def releasable_owner(lock_dir: Path, *, token: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    owner = read_owner(lock_dir)
+    if not owner:
+        return None, {
+            "ok": False,
+            "error": "missing_owner_metadata",
+            "lock_dir": display_repo_path(lock_dir),
+        }
+    record = lock_record(lock_dir)
+    if owner.get("token") != token:
+        return None, {"ok": False, "error": "token_mismatch", "lock": record}
+    if record.get("suspicious") or not record.get("identity_consistent"):
+        return None, {
+            "ok": False,
+            "error": "inconsistent_identity_metadata",
+            "lock": record,
+        }
+    return owner, None
+
+
 def release_one(path: str, *, token: str) -> dict[str, Any]:
     identity = canonicalize_path(path)
     normalized = identity.normalized_path
     display = identity.display
-    lock_dir = lock_dir_for(normalized, namespace=identity.namespace)
+    namespace_root = identity_namespace_root(identity)
+    lock_dir = lock_dir_for(
+        normalized,
+        namespace=identity.namespace,
+        namespace_root=namespace_root,
+    )
     if not lock_dir.exists():
         return {"ok": False, "path": display, "error": "not_claimed"}
-    owner = read_owner(lock_dir)
-    if not owner:
-        return {
-            "ok": False,
-            "path": display,
-            "error": "missing_owner_metadata",
-            "lock_dir": display_repo_path(lock_dir),
-        }
-    if owner.get("token") != token:
-        return {
-            "ok": False,
-            "path": display,
-            "error": "token_mismatch",
-            "lock": lock_record(lock_dir),
-        }
+    _owner, error = releasable_owner(lock_dir, token=token)
+    if error:
+        return {"path": display, **error}
     shutil.rmtree(lock_dir)
     return {"ok": True, "path": display, "released": True}
+
+
+def release_owned_by_token(token: str) -> dict[str, Any]:
+    candidates: list[tuple[Path, dict[str, Any]]] = []
+    failures: list[dict[str, Any]] = []
+    for lock_dir in iter_lock_dirs():
+        owner = read_owner(lock_dir)
+        if not owner or owner.get("token") != token:
+            continue
+        validated_owner, error = releasable_owner(lock_dir, token=token)
+        if error:
+            failures.append(error)
+        elif validated_owner is not None:
+            candidates.append((lock_dir, validated_owner))
+    if failures:
+        return {
+            "ok": False,
+            "error": "release_preflight_failed",
+            "released": [],
+            "failures": failures,
+        }
+    if not candidates:
+        return {"ok": False, "error": "no_claims_for_token", "released": []}
+
+    # Re-read every owner before deleting any claim. This keeps a changed or
+    # corrupted member from turning a recovery release into a partial release.
+    changed: list[dict[str, Any]] = []
+    for lock_dir, expected_owner in candidates:
+        current_owner = read_owner(lock_dir)
+        if current_owner != expected_owner:
+            changed.append({"lock_dir": display_repo_path(lock_dir), "error": "owner_changed_during_preflight"})
+    if changed:
+        return {
+            "ok": False,
+            "error": "release_preflight_failed",
+            "released": [],
+            "failures": changed,
+        }
+
+    released = []
+    for lock_dir, owner in candidates:
+        shutil.rmtree(lock_dir)
+        released.append(
+            {
+                "path": owner.get("path") or owner.get("normalized_path"),
+                "namespace": owner.get("namespace", "repo"),
+                "lock_dir": display_repo_path(lock_dir),
+            }
+        )
+    return {"ok": True, "released": released}
 
 
 def unique_sorted_paths(paths: list[str]) -> list[str]:
@@ -437,6 +580,14 @@ def cmd_claim(args: argparse.Namespace) -> int:
 
 
 def cmd_release(args: argparse.Namespace) -> int:
+    if not args.path:
+        try:
+            payload = release_owned_by_token(args.token)
+        except RegistryUnavailableError as exc:
+            emit({"ok": False, "error": "registry_unavailable", "detail": str(exc)}, pretty=args.pretty)
+            return 2
+        emit(payload, pretty=args.pretty)
+        return 0 if payload.get("ok") else 1
     try:
         paths = unique_sorted_paths(args.path)
     except PathPolicyError as exc:
@@ -606,7 +757,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 2
     normalized = identity.normalized_path
     display = identity.display
-    lock_dir = lock_dir_for(normalized, namespace=identity.namespace)
+    namespace_root = identity_namespace_root(identity)
+    lock_dir = lock_dir_for(
+        normalized,
+        namespace=identity.namespace,
+        namespace_root=namespace_root,
+    )
     if not lock_dir.exists():
         emit({"ok": True, "path": display, "namespace": identity.namespace, "claimed": False}, pretty=args.pretty)
         return 0
@@ -695,7 +851,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     release = subparsers.add_parser("release", help="release one or more claimed paths")
     add_common_arguments(release)
-    release.add_argument("--path", action="append", required=True, help="path to release; repeat for multi-path release")
+    release.add_argument("--path", action="append", help="path to release; omit to release all identity-consistent claims owned by the token")
     release.add_argument("--token", required=True, help="release token returned by claim")
     release.set_defaults(func=cmd_release)
 

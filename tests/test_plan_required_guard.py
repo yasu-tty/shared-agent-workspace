@@ -22,7 +22,7 @@ class PlanRequiredGuardTests(unittest.TestCase):
     def make_root(self) -> Path:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        root = Path(temporary.name)
+        root = Path(temporary.name).resolve()
         (root / "plans").mkdir()
         return root
 
@@ -299,14 +299,26 @@ class PlanRequiredGuardTests(unittest.TestCase):
         self.assertEqual(2, code)
         self.assertIn("target_not_planned", stderr)
 
+    def test_controlled_nonlegacy_process_tmp_root_is_supported(self) -> None:
+        root = self.make_root()
+        process_tmp_root = Path("/var/tmp").resolve() / f"plan-required-{root.name}"
+        target = (process_tmp_root / "planned.txt").as_posix()
+        self.write_plan(root, "fixture.md", target)
+
+        with mock.patch.object(guard, "SUPPORTED_TMP_ROOTS", (guard.TMP_ROOT, process_tmp_root)):
+            code, stderr = self.run_guard(root, self.payload(target))
+
+        self.assertEqual(0, code)
+        self.assertEqual("", stderr)
+
     def test_non_tmp_external_path_denies_before_plan_scan(self) -> None:
         root = self.make_root()
-        target = (REPO_ROOT.parent / "external-plan-required-scratch.txt").resolve().as_posix()
+        target = "/plan-required-unsupported/external-scratch.txt"
         self.write_plan(root, "fixture.md", target)
         code, stderr = self.run_guard(root, self.payload(target))
         self.assertEqual(2, code)
         self.assertIn("invalid_target_path", stderr)
-        self.assertIn("repository-external structured edits outside /tmp are not covered", stderr)
+        self.assertIn("other repository-external structured edits are not covered", stderr)
 
     def test_active_edit_work_file_activity_row_allows_edit(self) -> None:
         root = self.make_root()

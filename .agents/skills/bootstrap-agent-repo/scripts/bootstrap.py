@@ -14,6 +14,7 @@ from agent_lock_bundle import (
     CODEX_FEATURE_CONFIG,
     CONFIG_PATHS,
     ensure_no_active_transaction,
+    inspect_recovery_transaction,
     path_safety_error,
     reconcile_agent_lock_bundle,
     recover_interrupted,
@@ -21,6 +22,18 @@ from agent_lock_bundle import (
 )
 from plan_required_bundle import ASSETS as PLAN_REQUIRED_ASSETS
 from plan_required_bundle import reconcile_plan_required_bundle
+from distribution_state import (
+    DISTRIBUTION_NAME,
+    STATE_RELATIVE_PATH,
+    DistributionManifest,
+    DistributionStateError,
+    load_installed_state,
+    load_manifest,
+    make_carried_forward_invalidated_state,
+    make_installed_state,
+    state_relation,
+    write_installed_state,
+)
 
 
 EXCLUDE_FROM_SELF_INSTALL = {
@@ -322,6 +335,67 @@ def print_plan(plans: list[CopyPlan], *, mode: str, target_dir: Path, backup_roo
         print(f"  {marker} {plan.rel} ({plan.reason})")
 
 
+def distribution_status(manifest: DistributionManifest, target_dir: Path) -> dict[str, object]:
+    return state_relation(manifest, target_dir / STATE_RELATIVE_PATH)
+
+
+def managed_mutation_planned(
+    plans: list[CopyPlan],
+    runtime_report: dict[str, list[str]],
+    bundle_report: dict[str, object] | None,
+    plan_required_report: dict[str, object] | None,
+) -> bool:
+    return bool(
+        any(plan.action in {"create", "overwrite"} for plan in plans)
+        or runtime_report["planned"]
+        or (bundle_report is not None and bundle_report.get("would_change"))
+        or (plan_required_report is not None and plan_required_report.get("would_change"))
+    )
+
+
+def distribution_completeness_reasons(
+    args: argparse.Namespace,
+    plans: list[CopyPlan],
+    runtime_report: dict[str, list[str]],
+    bundle_report: dict[str, object] | None,
+    plan_required_report: dict[str, object] | None,
+) -> list[str]:
+    reasons: list[str] = []
+    if args.include or args.exclude:
+        reasons.append("filtered-apply")
+    if args.no_self_skill:
+        reasons.append("self-skill-excluded")
+    if args.agent_lock_hooks != "both":
+        reasons.append("noncanonical-agent-profile")
+    if any(plan.action == "skip" for plan in plans):
+        reasons.append("managed-files-skipped")
+    if runtime_report["errors"]:
+        reasons.append("runtime-directory-error")
+    if bundle_report is None or bundle_report.get("overall") not in {"full_success", "no_change"}:
+        reasons.append("agent-lock-bundle-incomplete")
+    if plan_required_report is not None and plan_required_report.get("overall") not in {"full_success", "no_change"}:
+        reasons.append("plan-required-bundle-incomplete")
+    return sorted(set(reasons))
+
+
+def command_exit_code(
+    runtime_report: dict[str, list[str]],
+    bundle_report: dict[str, object] | None,
+    plan_required_report: dict[str, object] | None,
+) -> int:
+    if runtime_report["errors"]:
+        return 1
+    if bundle_report and bundle_report["overall"] == "error":
+        return 1
+    if bundle_report and bundle_report["overall"] in {"partial", "blocked"}:
+        return 2
+    if plan_required_report and plan_required_report["overall"] == "error":
+        return 1
+    if plan_required_report and plan_required_report["overall"] in {"partial", "blocked"}:
+        return 2
+    return 0
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Bootstrap a Codex + Claude Code AI agent coordination template.")
     parser.add_argument("--target", required=True, help="Target repository directory")
@@ -331,6 +405,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--list", action="store_true", help="List template files and exit")
     parser.add_argument("--check-root-sync", action="store_true", help="Verify root files match assets/templates and exit")
     parser.add_argument("--yes", action="store_true", help="Accepted for non-interactive startup flows; no prompts are used")
+    parser.add_argument(
+        "--allow-downgrade",
+        action="store_true",
+        help="Allow a full apply whose candidate release is older than any recorded installed release",
+    )
     parser.add_argument(
         "--include",
         action="append",
@@ -385,13 +464,88 @@ def main() -> int:
     skill_dir = Path(__file__).resolve().parent.parent
     templates_dir = skill_dir / "assets" / "templates"
     target_dir = Path(args.target).expanduser().resolve()
+    manifest_path = skill_dir / "distribution.json"
 
-    if args.recover_agent_lock_bundle:
-        print(json.dumps(recover_interrupted(target_dir), indent=2, sort_keys=True))
+    if args.recover_agent_lock_bundle or args.rollback_agent_lock_transaction:
+        transaction_id = args.rollback_agent_lock_transaction
+        try:
+            transaction = inspect_recovery_transaction(target_dir, transaction_id)
+        except (RuntimeError, ValueError) as error:
+            print(f"ERROR: {error}")
+            return 2
+        manifest_error: str | None = None
+        try:
+            manifest = load_manifest(manifest_path)
+        except DistributionStateError as error:
+            manifest = None
+            manifest_error = str(error)
+        already_rolled_back = transaction.get("rollback_state") == "complete"
+        state_preservation_error: str | None = None
+        if not already_rolled_back:
+            reason = "agent-lock-rollback" if transaction_id is not None else "agent-lock-recovery"
+            try:
+                state = make_carried_forward_invalidated_state(target_dir / STATE_RELATIVE_PATH, reason=reason)
+            except DistributionStateError as error:
+                # An existing incompatible state is already fail-closed. Keep it
+                # byte-for-byte while still permitting the safety rollback.
+                state = None
+                state_preservation_error = str(error)
+            try:
+                if state is not None:
+                    write_installed_state(target_dir, state)
+            except DistributionStateError as error:
+                print("distribution_state=" + json.dumps({"relation": "incompatible", "error": str(error)}, sort_keys=True))
+                return 1
+        try:
+            if transaction_id is not None:
+                operation_report = rollback_transaction(target_dir, transaction_id)
+            else:
+                operation_report = recover_interrupted(target_dir)
+        except (RuntimeError, ValueError) as error:
+            print(f"ERROR: {error}")
+            return 2
+        print(json.dumps(operation_report, indent=2, sort_keys=True))
+        if manifest is not None:
+            final_report = distribution_status(manifest, target_dir)
+        else:
+            final_report = {
+                "candidate_release": None,
+                "distribution": DISTRIBUTION_NAME,
+                "installed_release": None,
+                "installed_status": "missing",
+                "manifest_error": manifest_error,
+                "relation": "legacy-unknown",
+                "state_path": STATE_RELATIVE_PATH.as_posix(),
+            }
+            installed_state_path = target_dir / STATE_RELATIVE_PATH
+            if installed_state_path.exists() or installed_state_path.is_symlink():
+                try:
+                    if installed_state_path.is_symlink():
+                        raise DistributionStateError(
+                            f"refusing symlinked installed-state path: {STATE_RELATIVE_PATH.as_posix()}"
+                        )
+                    installed = load_installed_state(installed_state_path)
+                except DistributionStateError as error:
+                    final_report.update(installed_status="incompatible", relation="incompatible", state_error=str(error))
+                else:
+                    # Without a candidate manifest a complete claim cannot be compared.
+                    final_report.update(
+                        installed_release=installed.release_version,
+                        installed_status=installed.status,
+                        relation="incompatible" if installed.status == "complete" else installed.status,
+                    )
+        if already_rolled_back:
+            final_report["installed_state_write"] = "skipped-rollback-already-complete"
+        elif state_preservation_error is not None:
+            final_report["installed_state_write"] = "skipped-incompatible-existing-state"
+        print("distribution_state=" + json.dumps(final_report, sort_keys=True))
         return 0
-    if args.rollback_agent_lock_transaction:
-        print(json.dumps(rollback_transaction(target_dir, args.rollback_agent_lock_transaction), indent=2, sort_keys=True))
-        return 0
+
+    try:
+        manifest = load_manifest(manifest_path)
+    except DistributionStateError as error:
+        print("distribution_state=" + json.dumps({"relation": "incompatible", "error": str(error)}, sort_keys=True))
+        return 1
 
     if not templates_dir.is_dir():
         raise SystemExit(f"Templates directory not found: {templates_dir}")
@@ -414,6 +568,16 @@ def main() -> int:
                 print(as_posix(rel))
         return 0
 
+    initial_distribution_report = distribution_status(manifest, target_dir)
+    print("distribution_state=" + json.dumps(initial_distribution_report, sort_keys=True))
+
+    if initial_distribution_report["relation"] == "incompatible" and not args.dry_run:
+        print("ERROR: installed distribution state is incompatible; inspect or repair it before applying")
+        return 2
+    if initial_distribution_report.get("release_relation") == "downgrade" and not args.allow_downgrade and not args.dry_run:
+        print("ERROR: candidate release is older than the installed release; use --allow-downgrade to proceed")
+        return 2
+
     if not args.dry_run:
         target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -428,7 +592,9 @@ def main() -> int:
     }[args.agent_lock_hooks]
     if bundle_agents and not args.dry_run:
         ensure_no_active_transaction(target_dir)
-    bundle_excludes = sorted(MANAGED_PLAN_REQUIRED_PATHS | (MANAGED_AGENT_LOCK_PATHS if bundle_agents else set()))
+    # Managed hook files must never fall back to an unprotected template copy,
+    # including when the caller opts out of agent-lock bundle reconciliation.
+    bundle_excludes = sorted(MANAGED_PLAN_REQUIRED_PATHS | MANAGED_AGENT_LOCK_PATHS)
 
     plans = build_plan(
         templates_dir,
@@ -465,13 +631,62 @@ def main() -> int:
         print("done")
         return 1
 
+    runtime_preview = ensure_runtime_dirs(target_dir, dry_run=True)
+    bundle_preview = None
+    if bundle_agents:
+        bundle_preview = reconcile_agent_lock_bundle(
+            target_dir,
+            templates_dir,
+            bundle_agents,
+            dry_run=True,
+        )
+    # New instructions depend on the matching hook bundle. Keep the adopter's
+    # existing files/state when that dependency already fails in the preview,
+    # rather than copying docs or the self skill before discovering the block.
+    if not args.dry_run and bundle_preview is not None and bundle_preview["overall"] not in {"full_success", "no_change"}:
+        print("runtime_dirs=" + json.dumps(runtime_preview, sort_keys=True))
+        print("agent_lock_bundle=" + json.dumps(bundle_preview, sort_keys=True))
+        print("ERROR: agent-lock preflight did not complete; no files applied. "
+              "Inspect the reported hook conflicts and selected agents, resolve the cause, then rerun bootstrap.")
+        print("done")
+        return command_exit_code(runtime_preview, bundle_preview, None)
+    plan_required_preview = None
+    if args.plan_required_hooks != "none":
+        plan_required_preview = reconcile_plan_required_bundle(
+            target_dir,
+            templates_dir,
+            args.plan_required_hooks,
+            args.plan_required_mode,
+            dry_run=True,
+        )
+    will_mutate = managed_mutation_planned(plans, runtime_preview, bundle_preview, plan_required_preview)
+
+    if not args.dry_run and will_mutate:
+        try:
+            write_installed_state(
+                target_dir,
+                make_installed_state(manifest, "partial", reason_codes=["apply-in-progress"]),
+            )
+        except DistributionStateError as error:
+            print("distribution_state=" + json.dumps({"relation": "incompatible", "error": str(error)}, sort_keys=True))
+            print("done")
+            return 1
+
     mode = "DRY RUN" if args.dry_run else "APPLY"
     print_plan(plans, mode=mode, target_dir=target_dir, backup_root=backup_root)
+    # Opting out of the bundle can still replace instructions that depend on it.
+    if not args.dry_run and not bundle_agents and any(
+        plan.action in {"create", "overwrite"}
+        and plan.rel in {"AGENT_RULES.md", "docs/agent/COORDINATION_GATE.md", "docs/agent/SETUP.md"}
+        for plan in plans
+    ):
+        print("WARNING: agent-lock bundle is not updated or compatibility-checked (--agent-lock-hooks none). "
+              "Check the applied instructions against effective hooks before resuming work.")
     apply_plan(plans, dry_run=args.dry_run, backup_root=backup_root, target_dir=target_dir)
-    runtime_report = ensure_runtime_dirs(target_dir, dry_run=args.dry_run)
+    runtime_report = runtime_preview if args.dry_run else ensure_runtime_dirs(target_dir, dry_run=False)
     print("runtime_dirs=" + json.dumps(runtime_report, sort_keys=True))
-    bundle_report = None
-    if bundle_agents:
+    bundle_report = bundle_preview if args.dry_run else None
+    if bundle_agents and not args.dry_run:
         bundle_report = reconcile_agent_lock_bundle(
             target_dir,
             templates_dir,
@@ -479,8 +694,10 @@ def main() -> int:
             dry_run=args.dry_run,
         )
         print("agent_lock_bundle=" + json.dumps(bundle_report, sort_keys=True))
-    plan_required_report = None
-    if args.plan_required_hooks != "none":
+    elif bundle_report is not None:
+        print("agent_lock_bundle=" + json.dumps(bundle_report, sort_keys=True))
+    plan_required_report = plan_required_preview if args.dry_run else None
+    if args.plan_required_hooks != "none" and not args.dry_run:
         plan_required_report = reconcile_plan_required_bundle(
             target_dir,
             templates_dir,
@@ -489,18 +706,39 @@ def main() -> int:
             dry_run=args.dry_run,
         )
         print("plan_required_bundle=" + json.dumps(plan_required_report, sort_keys=True))
+    elif plan_required_report is not None:
+        print("plan_required_bundle=" + json.dumps(plan_required_report, sort_keys=True))
+    exit_code = command_exit_code(runtime_report, bundle_report, plan_required_report)
+    completeness_reasons = distribution_completeness_reasons(
+        args,
+        plans,
+        runtime_report,
+        bundle_report,
+        plan_required_report,
+    )
+    skipped_managed_drift = any(plan.action == "skip" for plan in plans)
+    should_write_final_state = will_mutate or skipped_managed_drift or (
+        not completeness_reasons and initial_distribution_report["relation"] != "current"
+    )
+    if not args.dry_run and should_write_final_state:
+        if not completeness_reasons and exit_code == 0:
+            desired_state = make_installed_state(manifest, "complete")
+        else:
+            reasons = completeness_reasons or ["apply-did-not-complete"]
+            desired_state = make_installed_state(manifest, "partial", reason_codes=reasons)
+        try:
+            write_installed_state(target_dir, desired_state)
+        except DistributionStateError as error:
+            print("distribution_state=" + json.dumps({"relation": "incompatible", "error": str(error)}, sort_keys=True))
+            print("done")
+            return 1
+    final_distribution_report = distribution_status(manifest, target_dir)
+    if args.dry_run:
+        final_distribution_report["planned_complete"] = not completeness_reasons and exit_code == 0
+        final_distribution_report["planned_reasons"] = completeness_reasons
+    print("distribution_state=" + json.dumps(final_distribution_report, sort_keys=True))
     print("done")
-    if runtime_report["errors"]:
-        return 1
-    if bundle_report and bundle_report["overall"] == "error":
-        return 1
-    if bundle_report and bundle_report["overall"] in {"partial", "blocked"}:
-        return 2
-    if plan_required_report and plan_required_report["overall"] == "error":
-        return 1
-    if plan_required_report and plan_required_report["overall"] in {"partial", "blocked"}:
-        return 2
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

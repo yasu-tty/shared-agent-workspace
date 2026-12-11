@@ -70,6 +70,14 @@ docs-only、formatter、生成物更新、小さな1ファイル修正であっ�
 
 ## 4. 実装ルール
 
+### Managed agent-lock の取得と復旧
+
+Codex / Claude Code とも、hookの有効性を確認したsessionではactorとsession IDを省略し、claimを単独実行する。Codexはtool workdirをrepo rootに設定して `scripts/agent-lock claim --path <target> --role implementer --plan <plan>` を使う。Claude Codeはrepo rootから起動してproject hookを確認し、Bashでは確認済みのliteralなcanonical absolute CLI `<root>/scripts/agent-lock claim --path <target> --role implementer --plan <plan>` を使う（workdir引数は要求しない）。どちらも `cd … &&` を前置しない。path/planはCLI設置repo基準のまま保持する。hookが現在のidentityを補完し、人にID入力を要求しない。新session・子agent・runtime/settings変更後は `docs/agent/SETUP.md` の取得しないprobeで確認し、確認失敗なら業務claim/編集を止める。
+
+取得と編集・script・テストを同じcallへ連結しない。exit 0、JSON `ok=true`、必要な全path、自分のactor、非空sessionとtokenを確認してから後続を別callで実行する。構文/入口拒否でcallが未実行なら、通知に従い上記agent別の実行条件とcanonical absolute CLIで単独取得へ自律的に組み直し、元の作業を完了する。動的値のread-only確認は別call、修正取得は追加1回まで。競合・identity欠落・取得結果不明は診断して止め、盲目的に再取得しない。失敗/中断時も所有tokenだけを解放する。script内取得、親envの削除、hook無効化で拒否を回避しない。
+
+子agentへ同じpathを引き継ぐ場合、親の作業完了・release→子sessionのhook確認・claim→子の編集の順とする。詳しい対象範囲、standalone例、復旧は `docs/agent/COORDINATION_GATE.md`、導入/rollbackは `docs/agent/SETUP.md` を参照する。
+
 - 明示承認なしに destructive 操作、不可逆操作、広範囲削除、履歴改変、秘密情報の露出につながる操作をしない
 - public API を壊す変更は移行方針を plan に明記する
 - 重複が定着するまで抽象化を増やしすぎない

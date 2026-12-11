@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,12 @@ BUNDLE_ID = "plan-required"
 CONFIG_PATH = Path(".claude/settings.json")
 ASSETS = (Path("scripts/hooks/plan_required_guard.py"),)
 MODES = ("warning-only", "enforce")
-SUCCESS_STATES = {"created", "merged", "already_configured"}
+SUCCESS_STATES = {"created", "upgraded", "merged", "already_configured"}
+PREDECESSOR_ASSET_HASHES = {
+    "scripts/hooks/plan_required_guard.py": {
+        "682a6b2388586a26186256f47dea1fe5c02053fbbeb03cf552f77dd144f7bb25",
+    }
+}
 
 
 def desired_group(mode: str) -> dict[str, Any]:
@@ -116,8 +122,11 @@ def plan_asset_change(target_root: Path, templates_root: Path, rel: Path) -> tup
         return desired, None, "created"
     if target.is_dir():
         return None, f"managed path is directory: {rel.as_posix()}", "manual_required"
-    if target.read_bytes() == desired:
+    observed = target.read_bytes()
+    if observed == desired:
         return None, None, "already_configured"
+    if hashlib.sha256(observed).hexdigest() in PREDECESSOR_ASSET_HASHES.get(rel.as_posix(), set()):
+        return desired, None, "upgraded"
     return None, f"unknown or adopter-modified managed asset: {rel.as_posix()}", "manual_required"
 
 
@@ -226,6 +235,8 @@ def reconcile_plan_required_bundle(
         reconcile = "already_configured"
     elif config_state == "created" or "created" in asset_states:
         reconcile = "created"
+    elif "upgraded" in asset_states:
+        reconcile = "upgraded"
     else:
         reconcile = "merged"
     agent.update(

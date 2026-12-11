@@ -5,6 +5,7 @@ import datetime as dt
 import hashlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -22,9 +23,15 @@ SPEC.loader.exec_module(agent_lock)
 
 class AgentLockCliTests(unittest.TestCase):
     def setUp(self) -> None:
+        clean_env = {key: value for key, value in os.environ.items() if key not in {
+            "AGENT_LOCK_ACTOR", "AGENT_LOCK_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "AGENT_LOCK_ROLE",
+        }}
+        env_patch = mock.patch.dict(os.environ, clean_env, clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.lock_root = self.root / ".agents/runtime/locks"
         self.repo_patch = mock.patch.object(agent_lock, "REPO_ROOT", self.root)
         self.lock_patch = mock.patch.object(agent_lock, "LOCK_ROOT", self.lock_root)
@@ -33,12 +40,32 @@ class AgentLockCliTests(unittest.TestCase):
         self.addCleanup(self.repo_patch.stop)
         self.addCleanup(self.lock_patch.stop)
         self.tmp_path = agent_lock.TMP_ROOT / f"agent-lock-test-{self.root.name}"
+        self.dynamic_tmp_root = Path("/var/tmp").resolve() / f"agent-lock-dynamic-{self.root.name}"
+        self.temp_roots_patch = mock.patch.object(
+            agent_lock,
+            "SUPPORTED_TMP_ROOTS",
+            (agent_lock.TMP_ROOT, self.dynamic_tmp_root),
+        )
+        self.temp_roots_patch.start()
+        self.addCleanup(self.temp_roots_patch.stop)
 
     def run_cli(self, *arguments: str) -> tuple[int, dict]:
         stdout = io.StringIO()
         with redirect_stdout(stdout):
             return_code = agent_lock.main(list(arguments))
         return return_code, json.loads(stdout.getvalue())
+
+    def test_explicit_identity_overrides_inherited_parent_environment(self) -> None:
+        with mock.patch.dict(os.environ, {"AGENT_LOCK_ACTOR": "parent", "AGENT_LOCK_SESSION_ID": "parent-session",
+                                         "CLAUDE_CODE_SESSION_ID": "native-parent"}):
+            args = agent_lock.build_parser().parse_args([
+                "claim", "--path", "one.txt", "--actor=codex", "--session-id=child-session",
+            ])
+            self.assertEqual("codex", args.actor)
+            self.assertEqual("child-session", args.session_id)
+            standalone = agent_lock.build_parser().parse_args(["claim", "--path", "one.txt"])
+            self.assertEqual("parent", standalone.actor)
+            self.assertEqual("parent-session", standalone.session_id)
 
     def test_generated_token_is_safe_for_separate_release_argument(self) -> None:
         with mock.patch.object(agent_lock.secrets, "token_urlsafe", return_value="-leading-dash"):
@@ -155,6 +182,142 @@ class AgentLockCliTests(unittest.TestCase):
         self.assertEqual(0, return_code)
         self.assertTrue(release["ok"])
 
+    def test_dynamic_process_tmp_claim_uses_v3_self_describing_root(self) -> None:
+        target = self.dynamic_tmp_root / "nested/work.txt"
+        claim = agent_lock.claim_one(
+            target.as_posix(),
+            actor="codex",
+            plan=None,
+            session_id="session-a",
+            role=None,
+            note=None,
+            operation="edit",
+            stale_after_seconds=agent_lock.DEFAULT_STALE_SECONDS,
+            token="claim_dynamic",
+        )
+
+        owner_path = self.lock_root / f"{claim['hash']}.lock/owner.json"
+        owner = json.loads(owner_path.read_text(encoding="utf-8"))
+        self.assertEqual(3, owner["version"])
+        self.assertEqual("tmp", owner["namespace"])
+        self.assertEqual(self.dynamic_tmp_root.as_posix(), owner["namespace_root"])
+
+        other_process_root = Path("/var/tmp").resolve() / f"agent-lock-other-{self.root.name}"
+        with mock.patch.object(agent_lock, "SUPPORTED_TMP_ROOTS", (agent_lock.TMP_ROOT, other_process_root)):
+            record = agent_lock.lock_record(owner_path.parent)
+            self.assertTrue(record["identity_consistent"])
+            self.assertFalse(record["suspicious"])
+            unrelated = agent_lock.guard_targets(
+                [(other_process_root / "unrelated.txt").as_posix()],
+                actor="codex",
+                session_id="session-b",
+            )
+            self.assertEqual("allow", unrelated["decision"])
+            return_code, release = self.run_cli("release", "--token", "claim_dynamic")
+
+        self.assertEqual(0, return_code)
+        self.assertTrue(release["ok"])
+        self.assertEqual([target.as_posix()], [item["path"] for item in release["released"]])
+
+    def test_process_tmp_root_nested_under_legacy_tmp_stays_v2(self) -> None:
+        process_tmp_root = agent_lock.TMP_ROOT / f"agent-lock-process-{self.root.name}"
+        target = process_tmp_root / "work.txt"
+        with mock.patch.object(
+            agent_lock,
+            "SUPPORTED_TMP_ROOTS",
+            (agent_lock.TMP_ROOT, process_tmp_root),
+        ):
+            claim = agent_lock.claim_one(
+                target.as_posix(),
+                actor="codex",
+                plan=None,
+                session_id="session-a",
+                role=None,
+                note=None,
+                operation="edit",
+                stale_after_seconds=agent_lock.DEFAULT_STALE_SECONDS,
+                token="claim_nested_process_tmp",
+            )
+
+        owner_path = self.lock_root / f"{claim['hash']}.lock/owner.json"
+        owner = json.loads(owner_path.read_text(encoding="utf-8"))
+        expected_hash = hashlib.sha256(f"tmp\0{target.as_posix()}".encode()).hexdigest()
+        self.assertEqual(2, owner["version"])
+        self.assertEqual("tmp", owner["namespace"])
+        self.assertNotIn("namespace_root", owner)
+        self.assertEqual(expected_hash, owner["hash"])
+
+    def test_old_reader_treats_v3_record_as_suspicious(self) -> None:
+        target = self.dynamic_tmp_root / "work.txt"
+        claim = agent_lock.claim_one(
+            target.as_posix(),
+            actor="codex",
+            plan=None,
+            session_id="session-a",
+            role=None,
+            note=None,
+            operation="edit",
+            stale_after_seconds=agent_lock.DEFAULT_STALE_SECONDS,
+            token="claim_dynamic",
+        )
+        lock_dir = self.lock_root / f"{claim['hash']}.lock"
+
+        def old_reader_supports(value: object) -> bool:
+            return type(value) is int and value in {1, 2}
+
+        with mock.patch.object(
+            agent_lock,
+            "is_supported_record_version",
+            side_effect=old_reader_supports,
+        ):
+            record = agent_lock.lock_record(lock_dir)
+            self.assertFalse(record["identity_consistent"])
+            self.assertTrue(record["suspicious"])
+            guarded = agent_lock.guard_targets(
+                ["unrelated.txt"],
+                actor="codex",
+                session_id="session-b",
+            )
+
+        self.assertEqual("deny", guarded["decision"])
+        self.assertEqual("suspicious_lock", guarded["reason_code"])
+
+    def test_token_recovery_preflights_all_owned_claims_before_deleting(self) -> None:
+        first = agent_lock.claim_one(
+            "repo.txt",
+            actor="codex",
+            plan=None,
+            session_id="session-a",
+            role=None,
+            note=None,
+            operation="edit",
+            stale_after_seconds=agent_lock.DEFAULT_STALE_SECONDS,
+            token="claim_recovery",
+        )
+        second = agent_lock.claim_one(
+            (self.dynamic_tmp_root / "work.txt").as_posix(),
+            actor="codex",
+            plan=None,
+            session_id="session-a",
+            role=None,
+            note=None,
+            operation="edit",
+            stale_after_seconds=agent_lock.DEFAULT_STALE_SECONDS,
+            token="claim_recovery",
+        )
+        second_owner_path = self.lock_root / f"{second['hash']}.lock/owner.json"
+        second_owner = json.loads(second_owner_path.read_text(encoding="utf-8"))
+        second_owner["namespace_root"] = Path("/").as_posix()
+        second_owner_path.write_text(json.dumps(second_owner), encoding="utf-8")
+
+        return_code, release = self.run_cli("release", "--token", "claim_recovery")
+
+        self.assertEqual(1, return_code)
+        self.assertEqual("release_preflight_failed", release["error"])
+        self.assertEqual([], release["released"])
+        self.assertTrue((self.lock_root / f"{first['hash']}.lock").is_dir())
+        self.assertTrue((self.lock_root / f"{second['hash']}.lock").is_dir())
+
     def test_legacy_v1_record_without_namespace_remains_valid_repo_claim(self) -> None:
         normalized = "legacy-v1.txt"
         lock_dir = agent_lock.lock_dir_for(normalized)
@@ -227,12 +390,19 @@ class AgentLockCliTests(unittest.TestCase):
         self.assertEqual("allow", isolated["decision"])
         self.assertTrue(agent_lock.release_one(parent.as_posix(), token=claim["token"])["ok"])
 
-    def test_namespace_root_claims_overlap_all_descendants_only_in_their_namespace(self) -> None:
+    def test_namespace_roots_only_overlap_their_filesystem_subtrees(self) -> None:
         self.assertTrue(agent_lock.paths_overlap(".", "nested/file.txt", namespace="repo"))
         self.assertTrue(
             agent_lock.paths_overlap(
                 agent_lock.TMP_ROOT.as_posix(),
                 (agent_lock.TMP_ROOT / "nested/file.txt").as_posix(),
+                namespace="tmp",
+            )
+        )
+        self.assertFalse(
+            agent_lock.paths_overlap(
+                agent_lock.TMP_ROOT.as_posix(),
+                (self.dynamic_tmp_root / "work.txt").as_posix(),
                 namespace="tmp",
             )
         )
@@ -256,6 +426,35 @@ class AgentLockCliTests(unittest.TestCase):
             agent_lock.guard_targets([self.tmp_path.as_posix()], actor="codex", session_id="session-b")["decision"],
         )
         self.assertTrue(agent_lock.release_one(".", token=repo_root_claim["token"])["ok"])
+
+        tmp_root_claim = agent_lock.claim_one(
+            agent_lock.TMP_ROOT.as_posix(),
+            actor="codex",
+            plan=None,
+            session_id="session-a",
+            role=None,
+            note=None,
+            operation="edit",
+            stale_after_seconds=agent_lock.DEFAULT_STALE_SECONDS,
+            token="claim_tmp_root",
+        )
+        self.assertEqual(
+            "active_conflict",
+            agent_lock.guard_targets(
+                [self.tmp_path.as_posix()], actor="codex", session_id="session-b"
+            )["reason_code"],
+        )
+        self.assertEqual(
+            "allow",
+            agent_lock.guard_targets(
+                [(self.dynamic_tmp_root / "work.txt").as_posix()],
+                actor="codex",
+                session_id="session-b",
+            )["decision"],
+        )
+        self.assertTrue(
+            agent_lock.release_one(agent_lock.TMP_ROOT.as_posix(), token=tmp_root_claim["token"])["ok"]
+        )
 
     def test_invalid_namespace_record_fails_closed_as_suspicious(self) -> None:
         claim = agent_lock.claim_one(
@@ -295,7 +494,6 @@ class AgentLockCliTests(unittest.TestCase):
         original = json.loads(owner_path.read_text(encoding="utf-8"))
         mutations = [
             ("namespace", "repo"),
-            ("version", 3),
             ("version", True),
             ("version", 1.0),
             ("version", 2.0),
@@ -328,6 +526,37 @@ class AgentLockCliTests(unittest.TestCase):
         self.assertEqual("deny", guarded["decision"])
         self.assertEqual("suspicious_lock", guarded["reason_code"])
 
+    def test_v3_namespace_root_tampering_fails_closed(self) -> None:
+        target = self.dynamic_tmp_root / "work.txt"
+        claim = agent_lock.claim_one(
+            target.as_posix(),
+            actor="codex",
+            plan=None,
+            session_id="session-a",
+            role=None,
+            note=None,
+            operation="edit",
+            stale_after_seconds=agent_lock.DEFAULT_STALE_SECONDS,
+            token="claim_dynamic",
+        )
+        lock_dir = self.lock_root / f"{claim['hash']}.lock"
+        owner_path = lock_dir / "owner.json"
+        original = json.loads(owner_path.read_text(encoding="utf-8"))
+        for namespace_root in (None, "/", agent_lock.TMP_ROOT.as_posix(), "relative/root"):
+            with self.subTest(namespace_root=namespace_root):
+                owner = dict(original)
+                if namespace_root is None:
+                    owner.pop("namespace_root")
+                else:
+                    owner["namespace_root"] = namespace_root
+                owner_path.write_text(json.dumps(owner), encoding="utf-8")
+                record = agent_lock.lock_record(lock_dir)
+                self.assertFalse(record["identity_consistent"])
+                self.assertTrue(record["suspicious"])
+                guarded = agent_lock.guard_targets(["unrelated.txt"], actor="codex", session_id="session-b")
+                self.assertEqual("deny", guarded["decision"])
+                self.assertEqual("suspicious_lock", guarded["reason_code"])
+
     def test_symlinks_are_classified_by_resolved_target_and_other_external_is_rejected(self) -> None:
         repo_link = self.root / "link-to-tmp"
         repo_link.symlink_to(self.tmp_path)
@@ -343,7 +572,7 @@ class AgentLockCliTests(unittest.TestCase):
         with self.assertRaises(agent_lock.PathPolicyError):
             agent_lock.canonicalize_path("/tmpfoo/not-supported.txt")
         with self.assertRaises(agent_lock.PathPolicyError):
-            agent_lock.canonicalize_path("/var/tmp/not-supported.txt")
+            agent_lock.canonicalize_path("/agent-lock-unsupported/not-supported.txt")
 
     def test_diagnose_reports_repository_local_registry_scope(self) -> None:
         return_code, diagnose = self.run_cli("diagnose", "--path", self.tmp_path.as_posix())

@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -21,7 +22,7 @@ class PlanRequiredBundleTests(unittest.TestCase):
     def make_target(self) -> Path:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        target = Path(temporary.name)
+        target = Path(temporary.name).resolve()
         target.mkdir(exist_ok=True)
         return target
 
@@ -61,6 +62,39 @@ class PlanRequiredBundleTests(unittest.TestCase):
         command = config["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         self.assertIn("plan_required_guard.py", command)
         self.assertIn("--mode enforce", command)
+
+    def test_known_predecessor_guard_asset_is_upgraded(self) -> None:
+        target = self.make_target()
+        first = bundle.reconcile_plan_required_bundle(target, TEMPLATES, "claude-code", "warning-only")
+        self.assertEqual("full_success", first["overall"])
+        asset = target / "scripts/hooks/plan_required_guard.py"
+        predecessor = b"# known plan-required predecessor\n"
+        asset.write_bytes(predecessor)
+
+        with mock.patch.dict(
+            bundle.PREDECESSOR_ASSET_HASHES,
+            {"scripts/hooks/plan_required_guard.py": {bundle.hashlib.sha256(predecessor).hexdigest()}},
+            clear=True,
+        ):
+            report = bundle.reconcile_plan_required_bundle(target, TEMPLATES, "claude-code", "warning-only")
+
+        self.assertEqual("full_success", report["overall"])
+        self.assertEqual("upgraded", report["agents"]["claude-code"]["reconcile"])
+        self.assertEqual((TEMPLATES / "scripts/hooks/plan_required_guard.py").read_bytes(), asset.read_bytes())
+
+    def test_adopter_modified_guard_asset_is_preserved(self) -> None:
+        target = self.make_target()
+        first = bundle.reconcile_plan_required_bundle(target, TEMPLATES, "claude-code", "warning-only")
+        self.assertEqual("full_success", first["overall"])
+        asset = target / "scripts/hooks/plan_required_guard.py"
+        adopter_content = b"# adopter-modified plan-required guard\n"
+        asset.write_bytes(adopter_content)
+
+        report = bundle.reconcile_plan_required_bundle(target, TEMPLATES, "claude-code", "warning-only")
+
+        self.assertEqual("blocked", report["overall"])
+        self.assertEqual("manual_required", report["agents"]["claude-code"]["reconcile"])
+        self.assertEqual(adopter_content, asset.read_bytes())
 
     def test_dry_run_reports_planned_changes_without_configured_state(self) -> None:
         target = self.make_target()

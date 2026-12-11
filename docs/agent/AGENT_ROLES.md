@@ -73,7 +73,9 @@ This document defines reusable role templates for AI agents and humans working i
 - Must not touch: Implementation files unless explicitly assigned as a follow-up worker.
 - May review: All files in the change set.
 - Needs approval for: Direct code edits, scope expansion, or resolving conflicts by changing another agent's work.
-- Expected outputs: Findings ordered by severity, open questions, and validation gaps.
+- Expected outputs: Findings ordered by severity, open questions, validation gaps, and
+  the review record required in the active plan or checkpoint by `AGENT_RULES.md` and
+  `.agents/PLANS.md`. Updating that review record is review work, not an implementation edit.
 - Default test responsibility: Verify reported tests are appropriate; run additional checks only if assigned.
 
 ## Role assignment checklist

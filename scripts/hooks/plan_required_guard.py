@@ -7,6 +7,7 @@ import argparse
 import json
 import re
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,8 @@ from typing import Any
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit"}
 ALLOWED_STATES = {"Planned", "In progress"}
 TMP_ROOT = Path("/tmp").resolve()
+PROCESS_TMP_ROOT = Path(tempfile.gettempdir()).resolve()
+SUPPORTED_TMP_ROOTS = tuple(dict.fromkeys((TMP_ROOT, PROCESS_TMP_ROOT)))
 PLAN_SECTION_NAMES = {
     "Status",
     "Agreement summary",
@@ -31,8 +34,8 @@ WORK_ACTIVITY_ACTIVE_STATUSES = {"active", "in progress"}
 WORK_ACTIVITY_EDIT_OPERATIONS = {"edit", "write", "implement"}
 NEXT_ACTION = "create or update plans/*.md with executable routing and target file ownership before editing this file"
 EXTERNAL_NEXT_ACTION = (
-    "move the target under the repository, or use an explicitly planned /tmp scratch path; "
-    "repository-external structured edits outside /tmp are not covered"
+    "move the target under the repository, or use an explicitly planned path under the legacy /tmp "
+    "or this process's canonical temporary root; other repository-external structured edits are not covered"
 )
 
 
@@ -76,14 +79,20 @@ def resolve_target(root: Path, file_path: str) -> tuple[str | None, str | None]:
     except OSError:
         return None, "invalid_target_path"
     except ValueError:
-        try:
-            resolved.relative_to(TMP_ROOT)
-        except ValueError:
+        if not any(_is_relative_to(resolved, temp_root) for temp_root in SUPPORTED_TMP_ROOTS):
             return None, "invalid_target_path"
         return resolved.as_posix(), None
     if rel.as_posix() in {"", "."}:
         return None, "invalid_target_path"
     return rel.as_posix(), None
+
+
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
 
 
 def is_plan_path(rel: str) -> bool:

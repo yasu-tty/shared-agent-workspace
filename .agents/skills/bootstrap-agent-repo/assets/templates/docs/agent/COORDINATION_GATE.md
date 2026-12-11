@@ -137,62 +137,118 @@ File ownership claims must list the files each agent plans to touch. If a file i
 
 ## Runtime path claims
 
-For fast local exclusion before editing a path, agents may use the advisory path claim CLI:
+First confirm the managed session's hook with the no-acquisition probe in
+SETUP.md. Both agents omit actor/session ID and run the claim alone.
+For Codex, set the tool workdir to repository root:
 
 ```text
-scripts/agent-lock claim --path docs/agent/COORDINATION_GATE.md --actor codex --role implementer --session-id <opaque-session-label> --plan plans/example.md
-scripts/agent-lock release --path docs/agent/COORDINATION_GATE.md --token <token>
+scripts/agent-lock claim --path docs/agent/COORDINATION_GATE.md --role implementer --plan plans/example.md
+```
+
+For Claude Code, start the session at repository root and confirm the project
+hooks are loaded. Bash has no workdir argument. Use the verified literal
+canonical absolute CLI path (replace <root> with the actual path, quoted as
+needed), without a cd prefix:
+
+```text
+<root>/scripts/agent-lock claim --path docs/agent/COORDINATION_GATE.md --role implementer --plan plans/example.md
+```
+
+Once that project hook is running, the bridge accepts this absolute CLI from
+a different valid absolute cwd. This does not guarantee hook discovery when
+starting a session elsewhere. Keep path/plan relative to the CLI's repository.
+
+After exit 0 and JSON ok=true, check every requested path, your actor, a
+nonempty session and the returned token. Only then edit or run the original
+script/test in a separate tool call. Release only the owned token:
+
+```text
+scripts/agent-lock release --token <token>
 scripts/agent-lock status --path docs/agent/COORDINATION_GATE.md
 scripts/agent-lock list
-scripts/agent-lock guard --path docs/agent/COORDINATION_GATE.md --actor codex --session-id <opaque-session-label>
 scripts/agent-lock diagnose --path docs/agent/COORDINATION_GATE.md
-scripts/agent-lock claim --path /tmp/example-scratch --actor codex --session-id <opaque-session-label> --plan plans/example.md
 ```
 
-Path claims complement the PLAN; they do not replace Status, Work file activity, locked files, or handoff updates. Claim source, docs, test, or PLAN paths immediately before editing them. For PLAN updates, keep the claim short-lived: claim the PLAN path, reread it, update only the needed sections, then release.
+Path claims complement the PLAN. Claim immediately before editing; keep PLAN
+claims short-lived: claim, reread, edit, release. Metadata is advisory, not
+authentication. Never invent a managed ID or copy the parent agent's ID.
 
-Session metadata is advisory display and triage context, not authentication or authorization. Use the PLAN routing fields and handoff checkpoint to decide who may implement or review. Recommended claim metadata:
+The bridge uses the current PreToolUse payload session_id and the actor fixed
+by the adapter (the default Codex entry or --agent claude-code). It adds missing
+identity, rejects mismatched/empty/duplicate/abbreviated options, and preserves
+all input fields and original command text except inserted identity. Codex
+requires PreToolUse permissionDecision=allow with updatedInput; Claude receives
+updatedInput without a permission decision. No PermissionRequest approval is
+added. Verify platform permissions with the actual runtime before rollout.
+Matching explicit literal identity remains valid. Parent environment
+defaults cannot override these arguments. The common CLI and capture are unchanged.
+
+A direct claim accepts literal arguments, including quoted spaces/operators.
+Expansions, substitutions, redirects, pipes and connected calls are rejected.
+Recognized claim && test, claim ; edit and claim | jq calls are denied before
+the entire call executes, even with explicit IDs. The agent must autonomously
+replan using the canonical absolute CLI, omitting identity and preserving
+role/plan/repository-relative paths. Codex must set the tool workdir to root;
+Claude uses the absolute CLI without a workdir argument. Neither agent may
+prepend cd or chain another command. Resolve dynamic values with
+separate read-only calls; make at most one corrected claim attempt. Read the
+full claim JSON without a pipe, confirm success, then finish the original work
+separately. Do not ask a human to manually split a recoverable call.
+Conflict, missing identity, repeated failure or uncertain acquisition requires
+diagnosis and stopping, not blind reacquisition or editing. A later test failure
+does not require another claim; release the owned token even on interruption.
+
+Limited nonstandard entrances (cd <literal> && <managed-cli> claim,
+bash/sh launcher, python/python3 core, and command-position
+$PWD/scripts/agent-lock claim) prompt the same replanning. Names in printf,
+search patterns or documentation are not claims. Generic wrappers, aliases,
+env-prefixed commands, script-internal claims, complex control flow and other
+tools remain outside coverage. Never use them to bypass a denial. For an editing
+helper script, first directly claim all known targets, confirm success, run the
+script, await completion, then release. Unknown targets require planning.
+
+Standalone terminal / CI is a separate caller-managed contract, not a managed
+fallback. This explicit example applies only to that context:
 
 ```text
-AGENT_LOCK_ACTOR=codex
-AGENT_LOCK_SESSION_ID=<opaque-session-label>
-AGENT_LOCK_ROLE=implementer|reviewer|validator|planner
+scripts/agent-lock claim --path docs/example.md --actor ci --session-id <caller-owned-unique-id> --role validator --plan plans/example.md
 ```
 
-`--session-id` defaults from `AGENT_LOCK_SESSION_ID`, then from `CLAUDE_CODE_SESSION_ID` when available inside Claude Code Bash tool subprocesses. `--role` defaults from `AGENT_LOCK_ROLE`. Explicit CLI options override environment defaults.
+There explicit arguments still override AGENT_LOCK_* defaults; session defaults
+fall back from AGENT_LOCK_SESSION_ID to CLAUDE_CODE_SESSION_ID. The caller owns
+identity/token lifecycle. Managed agents do not switch to this path on errors.
 
-Use separate opaque labels for separate sessions, for example:
+For Codex→Claude or Claude→Codex handoff, finish/release the parent's claims
+before the child claims the same targets. Verify each child's real session/hook
+before its first business claim; preserving parent environment is intentional.
+Same-parent same-ID subagent isolation is not added.
 
-```text
-scripts/agent-lock claim --path scripts/example.py --actor codex --session-id codex-session-a --role implementer --plan plans/example.md
-scripts/agent-lock claim --path plans/example.md --actor codex --session-id codex-session-b --role reviewer --plan plans/example.md
-scripts/agent-lock claim --path .claude/settings.json.example --actor claude-code --session-id "$CLAUDE_CODE_SESSION_ID" --role implementer --plan plans/example.md
-```
-
-The managed hook bundle records minimized session-start metadata under `.agents/runtime/agent-sessions/<agent>/` using `scripts/hooks/agent_capture_session.py`. Claude Code appends `AGENT_LOCK_SESSION_ID` to `CLAUDE_ENV_FILE`; Codex uses `scripts/hooks/agent_claim_session.py` to inject the current hook session into safely parsed direct `agent-lock claim` commands. Capture records are diagnostic only and are never used to guess the current Codex identity.
+SessionStart still records diagnostic metadata under .agents/runtime/agent-sessions;
+Claude exports AGENT_LOCK_SESSION_ID for existing callers. Both managed claim
+adapters use current hook identity, never diagnostic records as an identity oracle.
 Capture records keep only schema version, agent, source, session ID, hook event, cwd, and recorded time. After creating the current record, best-effort pruning removes records older than 7 days and bounds each agent directory to the newest 100 records without deleting the current record.
 
-Managed hooks call `scripts/hooks/agent_lock_guard.py` before captured standard edit tool calls. This is an intercepted-tool hard block, not filesystem-wide mutual exclusion. The supported edit paths are Claude Code `PreToolUse` for `Edit|Write|MultiEdit` and Codex `PreToolUse` for canonical `apply_patch` tool calls using `apply_patch` or `Edit|Write` matcher alias. Codex claim-session rewriting covers only safely parsed direct claim commands; complex commands require an explicit session ID or remain outside claimed coverage. Other shell writes and uncaptured paths remain outside this boundary.
+Managed hooks call `scripts/hooks/agent_lock_guard.py` before captured standard edit tool calls. This is an intercepted-tool hard block, not filesystem-wide mutual exclusion. The supported edit paths are Claude Code `PreToolUse` for `Edit|Write|MultiEdit` and Codex `PreToolUse` for canonical `apply_patch` tool calls using `apply_patch` or `Edit|Write` matcher alias. Both claim-session adapters cover literal direct claims; recognized complex claims must be split even with explicit IDs. Other shell writes and uncaptured paths remain outside this boundary.
 
-When the opt-in plan-required bundle is enabled for Claude Code, managed hooks place `scripts/hooks/plan_required_guard.py` before `scripts/hooks/agent_lock_guard.py` for `PreToolUse(Edit|Write|MultiEdit)`. A non-plan target must match exactly one executable `plans/*.md` that records usable routing, no blocking unresolved decisions, and explicit target ownership / work-file coverage. Draft, planning-only, blocking-agreement, stale matrix, locked-target, missing-target, and ambiguous multiple-plan matches warn or deny according to the configured mode. Repository-internal targets are matched as repository-relative paths. `/tmp` scratch targets are still edits; they are allowed only when the symlink-resolved absolute `/tmp/...` path is explicitly covered by the PLAN. Other repository-external structured-edit targets remain outside first-slice coverage and are denied. Cross-plan exclusion is not provided by plan-required alone: `Locked files` prevents that same PLAN from authorizing the target, while cross-plan mutual exclusion still relies on coordination plus active `agent-lock` claims.
+When the opt-in plan-required bundle is enabled for Claude Code, managed hooks place `scripts/hooks/plan_required_guard.py` before `scripts/hooks/agent_lock_guard.py` for `PreToolUse(Edit|Write|MultiEdit)`. A non-plan target must match exactly one executable `plans/*.md` that records usable routing, no blocking unresolved decisions, and explicit target ownership / work-file coverage. Draft, planning-only, blocking-agreement, stale matrix, locked-target, missing-target, and ambiguous multiple-plan matches warn or deny according to the configured mode. Repository-internal targets are matched as repository-relative paths. Scratch targets under either resolved legacy `/tmp` or the canonical temporary root selected by `tempfile.gettempdir()` for that process are still edits; they are allowed only when the symlink-resolved absolute path is explicitly covered by the PLAN. Other repository-external structured-edit targets remain outside coverage and are denied. Cross-plan exclusion is not provided by plan-required alone: `Locked files` prevents that same PLAN from authorizing the target, while cross-plan mutual exclusion still relies on coordination plus active `agent-lock` claims.
 
-When both Claude Code bundles are active, `Edit`, `Write`, and `MultiEdit` use both layers. A symlink-resolved `/tmp` target covered by one executable PLAN proceeds only when agent-lock also finds no conflicting claim; no claim and the same session's claim allow, while another session's active, stale, or suspicious claim denies. Passing both project guards is not permission by itself: platform / sandbox policy remains authoritative. Non-`/tmp` repository-external targets remain denied.
+When both Claude Code bundles are active, `Edit`, `Write`, and `MultiEdit` use both layers. A symlink-resolved target under a supported temporary root and covered by one executable PLAN proceeds only when agent-lock also finds no conflicting claim; no claim and the same session's claim allow, while another session's active, stale, or suspicious claim denies. Passing both project guards is not permission by itself: platform / sandbox policy remains authoritative. Repository-external targets outside the supported temporary roots remain denied.
 
 Start Claude Code with the repository root as its working directory. If Claude Code starts from a deeper directory such as `docs/`, it may not load the repository-root `.claude/settings.json`; in that case neither the SessionStart recorder nor the `PreToolUse(Edit|Write|MultiEdit)` guard runs. `${CLAUDE_PROJECT_DIR}` anchors commands only after the settings file has been loaded and does not discover the repository-root settings. Treat deeper-directory startup as outside the current `agent-lock` enforcement boundary and do not claim protection without direct runtime evidence.
 
-`scripts/agent-lock guard` is read-only. It evaluates symlink-resolved targets in the `repo` or `tmp` namespace against `.agents/runtime/locks/` and returns structured JSON with `decision`, `reason_code`, `resolution`, namespace-aware `targets`, and `findings`. Parent / child overlap applies only inside one namespace; repo `tmp/foo` never collides with absolute `/tmp/foo`. In hard-block mode, active conflicts, stale candidates, suspicious / malformed locks, invalid targets, registry failures, and adapter-level parse failures must fail closed. `scripts/agent-lock diagnose` is the read-only recovery entrypoint for humans; it reports repository-local registry scope, target namespace, canonical path, owner metadata, timestamps, stale / suspicious evidence, and parse / registry details when available.
+`scripts/agent-lock guard` is read-only. It evaluates symlink-resolved targets in the `repo` or `tmp` namespace against `.agents/runtime/locks/` and returns structured JSON with `decision`, `reason_code`, `resolution`, namespace-aware `targets`, and `findings`. Parent / child overlap applies only inside one namespace; repo `tmp/foo` never collides with absolute `/tmp/foo`. Inside the `tmp` namespace, overlap follows canonical absolute filesystem ancestry, so a claim at the legacy `/tmp` root covers its descendants but does not cover a disjoint supported temporary root. In hard-block mode, active conflicts, stale candidates, suspicious / malformed locks, invalid targets, registry failures, and adapter-level parse failures must fail closed. `scripts/agent-lock diagnose` is the read-only recovery entrypoint for humans; it reports repository-local registry scope, target namespace, canonical path, owner metadata, timestamps, stale / suspicious evidence, and parse / registry details when available.
 
 Codex patch target extraction belongs to the Codex hook bridge, not to the common guard. If a Codex `apply_patch` command cannot be parsed safely, the bridge must deny the whole tool call with `unparseable_patch` before invoking the common guard. Codex self-claim matching is parent `session_id` scoped in this first slice; same-parent subagent-to-subagent exclusion is not claimed.
 
 For Codex CLI, project-local hooks require the project `.codex/` layer and the exact hook definition hash to be trusted. Use `/hooks` to inspect hook sources, review / trust changed hooks, and confirm the guard bridge is enabled. For non-CLI Codex surfaces, use the available equivalent inspection mechanism plus allow / deny fixtures before claiming hard-block coverage.
 
-Codex managed hook commands resolve the managed project root without Git: each command searches upward from its execution directory for the target hook script paired with a root marker (`AGENT_RULES.md` or a `.git` / `.hg` / `.sl` entry). When no managed root is found, the SessionStart recorder reports a warning only, the pre-edit guard fails closed with `managed_root_unresolved`, and the claim-session bridge performs no rewrite. `agent_claim_session.py` applies the same managed-root criteria (a root marker paired with `scripts/agent-lock`) when matching direct claim commands, so non-Git managed roots are supported for session injection.
+Codex managed hook commands resolve the managed project root without Git: each command searches upward from its execution directory for the target hook script paired with a root marker (`AGENT_RULES.md` or a `.git` / `.hg` / `.sl` entry). When no managed root is found, the SessionStart recorder reports a warning only, the pre-edit guard fails closed with `managed_root_unresolved`, and the claim-session bridge performs no rewrite. The running `agent_claim_session.py` resolves its installed root from its own path and verifies its root marker and CLI/core. Root-workdir relative calls and the installed canonical absolute CLI are supported, including non-Git roots. An absolute CLI does not make the outer Codex hook load outside its root-discovery boundary; use root tool workdir for recovery.
 
-Claim paths are resolved before classification. Repository targets keep the legacy repository-relative identity and hash. Targets under resolved `/tmp` use an explicit `tmp` namespace, resolved absolute path, and domain-separated hash. Relative CLI paths remain repository-root-relative; every other repository-external target is rejected before acquisition. Legacy version 1 records without a namespace continue to mean `repo`; new records are version 2.
+Claim paths are resolved before classification, with the repository checked first. Repository targets keep the legacy repository-relative identity and hash. Targets under resolved legacy `/tmp` and the process-start canonical value of `tempfile.gettempdir()` use the `tmp` namespace. Legacy `/tmp` claims keep version 2 and their existing domain-separated hash. A claim under a supported non-legacy temporary root uses version 3, records canonical `namespace_root`, and binds that root into its hash so another process can validate the existing record without gaining permission to create new claims under the old root. Relative CLI paths remain repository-root-relative; every other repository-external target is rejected before acquisition. Legacy version 1 records without a namespace continue to mean `repo`.
 
-The CLI stores local runtime claim metadata under `.agents/runtime/locks/`. The registry is repository-local, so a `/tmp` claim coordinates only participants using that repository and is not machine-wide exclusion. Hook session records are stored under `.agents/runtime/agent-sessions/`. These directories are ignored and must not be treated as shared truth. Stale, missing-owner, malformed-owner, or otherwise suspicious claims should be reported for human or owner judgment; do not automatically delete another actor's claim without explicit approval. Do not store secrets or other non-shareable data in `/tmp`; platform permissions and the repository's data-handling policy remain authoritative.
+The CLI stores local runtime claim metadata under `.agents/runtime/locks/`. The registry is repository-local, so a temporary-root claim coordinates only participants using that repository and is not machine-wide exclusion. Hook session records are stored under `.agents/runtime/agent-sessions/`. These directories are ignored and must not be treated as shared truth. Stale, missing-owner, malformed-owner, or otherwise suspicious claims should be reported for human or owner judgment; do not automatically delete another actor's claim without explicit approval. Do not store secrets or other non-shareable data in any supported temporary root; platform permissions and the repository's data-handling policy remain authoritative.
 
-Before downgrading to an agent-lock version that cannot address `tmp` namespace records, use the current CLI to list / diagnose claims and release only owned `tmp` claims. If another owner, stale evidence, or suspicious metadata remains, stop for human resolution instead of deleting the record or continuing the downgrade.
+Before downgrading to an agent-lock version that cannot address version 3 records, use the current CLI to list / diagnose claims. If the creating process now has a different temporary root, recover all identity-consistent claims for an owned transaction with `scripts/agent-lock release --token <token>`; the CLI preflights every matching record before deletion and does not treat unrelated suspicious records as owned. Never record the token in a PLAN or shared log. If another owner, an unknown token, stale evidence, identity inconsistency, or a release failure remains, stop for human resolution instead of deleting the record or continuing the downgrade.
 
 ## Handoff and conflict owner
 

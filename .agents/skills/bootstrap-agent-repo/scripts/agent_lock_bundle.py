@@ -15,9 +15,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    import tomllib
+except ImportError:  # Older Python can still reconcile; unknown TOML stays manual.
+    tomllib = None
+
 
 BUNDLE_ID = "agent-lock"
-BUNDLE_VERSION = 3
+BUNDLE_VERSION = 5
 REPORT_VERSION = 1
 AGENTS = ("codex", "claude-code")
 CONFIG_PATHS = {
@@ -33,12 +38,19 @@ COMMON_ASSETS = (
 )
 AGENT_ASSETS = {
     "codex": (*COMMON_ASSETS, Path("scripts/hooks/agent_claim_session.py")),
-    "claude-code": COMMON_ASSETS,
+    "claude-code": (*COMMON_ASSETS, Path("scripts/hooks/agent_claim_session.py")),
 }
 # Known content hashes of managed assets from earlier bundle generations.
 # An observed asset matching any generation here is upgraded in place;
 # anything else is treated as adopter-modified and becomes manual_required.
 PREDECESSOR_ASSET_HASHES: dict[int, dict[str, str]] = {
+    4: {
+        "scripts/agent-lock": "fd2109a666d8a973abc3c56a99506b514aab58ac2c5fbb6fd6259a62a3fc410f",
+        "scripts/agent_lock.py": "2f349384003df067be0a9a1e5e3e77c1d2355ea6c5f15c866ef0611055b37594",
+        "scripts/hooks/agent_capture_session.py": "d019dfd9dae53694b04cb1e50150b72e694851aede2e63c07f9e71a8a4741f5a",
+        "scripts/hooks/agent_lock_guard.py": "ae06b454af005a55863689b876da50c0a86d3a34e695315c4fe88a3f1adf99b6",
+        "scripts/hooks/agent_claim_session.py": "1d66222a2b41f242639db0a924f552d7b339433d46c5807f922103ef49ba5e78",
+    },
     0: {
         "scripts/agent-lock": "fd2109a666d8a973abc3c56a99506b514aab58ac2c5fbb6fd6259a62a3fc410f",
         "scripts/agent_lock.py": "566ee552fe186e889dd3690826eee13c96b04d6330a4eaf5529e883da892d37d",
@@ -52,6 +64,10 @@ PREDECESSOR_ASSET_HASHES: dict[int, dict[str, str]] = {
     2: {
         "scripts/agent_lock.py": "0412701ff00d1980eb7023563e4e663c9081c7c98b624e52f343484dca8d46b4",
         "scripts/hooks/agent_lock_guard.py": "00f4e4e378ff7becc4624682a7c50e385d5a5dc3a142d6c1415217c7604702ee",
+    },
+    3: {
+        "scripts/agent_lock.py": "44f0cd3a02419c59216305373da8b7f96607487c03d00e4582ddd9677154d29f",
+        "scripts/hooks/agent_lock_guard.py": "ae06b454af005a55863689b876da50c0a86d3a34e695315c4fe88a3f1adf99b6",
     },
 }
 MANAGED_SCRIPT_NAMES = (
@@ -211,12 +227,12 @@ V2_CLAUDE_GROUPS: dict[str, list[dict[str, Any]]] = {
         }
     ],
 }
-# Managed hook-group shapes from earlier bundle generations, recognized for
-# in-place upgrade. Claude v1 groups equal the current desired config, so the
-# desired-config comparison already covers them.
+# Preserve exact v4 groups independently of future template changes.
+V4_CLAUDE_GROUPS = json.loads(json.dumps(V2_CLAUDE_GROUPS))
+V4_CLAUDE_GROUPS["PreToolUse"][0]["matcher"] = "Edit|Write|MultiEdit"
 PREDECESSOR_GROUPS: dict[str, dict[int, dict[str, list[dict[str, Any]]]]] = {
-    "codex": {0: V0_GROUPS["codex"], 1: V1_CODEX_GROUPS, 2: V2_CODEX_GROUPS},
-    "claude-code": {0: V0_GROUPS["claude-code"], 2: V2_CLAUDE_GROUPS},
+    "codex": {0: V0_GROUPS["codex"], 1: V1_CODEX_GROUPS, 2: V2_CODEX_GROUPS, 4: V2_CODEX_GROUPS},
+    "claude-code": {0: V0_GROUPS["claude-code"], 2: V2_CLAUDE_GROUPS, 4: V4_CLAUDE_GROUPS},
 }
 
 
@@ -309,21 +325,66 @@ def codex_owner_state(target_root: Path) -> tuple[str | None, str | None]:
     return None, None
 
 
-def has_competing_codex_bash(config: dict[str, Any], desired: dict[str, list[dict[str, Any]]]) -> bool:
-    # Bash groups from known predecessor generations are upgrade targets,
-    # not competing rewriters, so they must not trigger manual_required.
-    known_fingerprints = {group_fingerprint(group) for group in desired.get("PreToolUse", []) if group.get("matcher") == "Bash"}
-    for generation_groups in PREDECESSOR_GROUPS["codex"].values():
-        known_fingerprints |= {
-            group_fingerprint(group)
-            for group in generation_groups.get("PreToolUse", [])
-            if group.get("matcher") == "Bash"
-        }
+def unselected_consumer_possible(target_root: Path, agent: str) -> bool:
+    """Only skip shared-asset protection when project hook references are absent."""
+    def path_state(rel: Path) -> str:
+        try:
+            if path_safety_error(target_root, rel):
+                return "unknown"
+            (target_root / rel).stat()
+        except FileNotFoundError:
+            return "absent"
+        except OSError:
+            return "unknown"
+        return "present"
+
+    if path_state(CONFIG_PATHS[agent]) != "absent":
+        return True
+    if agent != "codex":
+        return False
+    features_state = path_state(CODEX_FEATURE_CONFIG)
+    if features_state == "absent":
+        return False
+    if features_state == "unknown":
+        return True
+    features = target_root / CODEX_FEATURE_CONFIG
+    if tomllib is None:
+        return True
+    try:
+        config = tomllib.loads(features.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return True
+
+    def mentions_hooks(value: Any, path: tuple[str, ...] = ()) -> bool:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                child_path = (*path, key)
+                # This boolean enables/disables hooks; it is not a hook reference.
+                if child_path == ("features", "hooks") and isinstance(child, bool):
+                    continue
+                if key == "hooks" or mentions_hooks(child, child_path):
+                    return True
+        elif isinstance(value, list):
+            return any(mentions_hooks(child, path) for child in value)
+        return False
+
+    return mentions_hooks(config)
+
+
+def has_competing_bash(agent: str, config: dict[str, Any], desired: dict[str, list[dict[str, Any]]]) -> bool:
+    known = {group_fingerprint(group) for group in desired.get("PreToolUse", [])}
+    for generation in PREDECESSOR_GROUPS[agent].values():
+        known.update(group_fingerprint(group) for group in generation.get("PreToolUse", []))
     for group in config.get("hooks", {}).get("PreToolUse", []):
-        if group.get("matcher") != "Bash":
+        if group_fingerprint(group) in known:
             continue
-        if group_fingerprint(group) not in known_fingerprints:
-            return True
+        matcher = group.get("matcher", "")
+        # Matchers may be regexes: even an alphabetic fragment like "ash"
+        # can overlap Bash. Only known non-shell tool names prove separation.
+        non_shell_tools = {"Read", "Edit", "Write", "MultiEdit", "Glob", "Grep"}
+        if isinstance(matcher, str) and set(matcher.split("|")) <= non_shell_tools:
+            continue
+        return True
     return False
 
 
@@ -343,7 +404,7 @@ def merge_config(agent: str, current_data: bytes | None, desired_data: bytes) ->
         return "manual_required", None, [], str(exc), None
     if agent == "claude-code" and current.get("disableAllHooks") is True:
         return "disabled_by_owner", None, [], "disableAllHooks is explicitly true", None
-    if agent == "codex" and has_competing_codex_bash(current, desired_groups):
+    if has_competing_bash(agent, current, desired_groups):
         return "manual_required", None, [], "existing project-local PreToolUse(Bash) hook may rewrite updatedInput", None
 
     current_managed = managed_groups(current)
@@ -432,6 +493,34 @@ def overall_result(results: dict[str, dict[str, Any]], selected: list[str], wrot
 def transaction_paths(target_root: Path) -> tuple[Path, Path]:
     root = target_root / ".agents" / "runtime" / "bootstrap-transactions"
     return root, root / "active.json"
+
+
+def recovery_transaction_path(target_root: Path, transaction_id: str | None) -> Path:
+    target_root = target_root.resolve()
+    if not target_root.is_dir():
+        raise RuntimeError("target must exist as a directory before recovery or rollback")
+    transaction_root, active = transaction_paths(target_root)
+    if transaction_id is None:
+        path = active
+        missing_error = "no active agent-lock bundle transaction"
+    else:
+        if not transaction_id or Path(transaction_id).name != transaction_id or transaction_id in {".", ".."}:
+            raise RuntimeError("invalid agent-lock transaction ID")
+        path = transaction_root / f"{transaction_id}.json"
+        missing_error = f"transaction manifest not found: {transaction_id}"
+    if not path.is_file():
+        raise RuntimeError(missing_error)
+    return path
+
+
+def inspect_recovery_transaction(target_root: Path, transaction_id: str | None) -> dict[str, Any]:
+    """Read recovery metadata without mutating the transaction or target."""
+    path = recovery_transaction_path(target_root, transaction_id)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise RuntimeError(f"cannot read agent-lock transaction manifest {path.name}: {exc}") from exc
+    return load_json_bytes(data, path.as_posix())
 
 
 def ensure_no_active_transaction(target_root: Path) -> None:
@@ -549,6 +638,20 @@ def restore_json_change(target: Path, record: dict[str, Any]) -> None:
 def rollback_manifest(manifest_path: Path) -> dict[str, Any]:
     manifest = load_json_bytes(manifest_path.read_bytes(), manifest_path.as_posix())
     if manifest.get("rollback_state") == "complete":
+        if manifest_path.name == "active.json":
+            transaction_id = manifest.get("transaction_id")
+            if not isinstance(transaction_id, str) or not transaction_id or Path(transaction_id).name != transaction_id:
+                raise RuntimeError("completed active transaction has an invalid transaction ID")
+            completed = manifest_path.parent / f"{transaction_id}.json"
+            if completed.exists():
+                raise RuntimeError(f"cannot finalize completed active transaction; destination exists: {completed.name}")
+            try:
+                os.replace(manifest_path, completed)
+            except OSError as exc:
+                raise RuntimeError(f"cannot finalize completed active transaction: {exc}") from exc
+            report = dict(manifest)
+            report["recovery_action"] = "finalized-complete-transaction"
+            return report
         return manifest
     target_root = Path(manifest["target_root"])
     transaction_root, active_path = transaction_paths(target_root)
@@ -589,7 +692,7 @@ def isolate_shared_asset_changes(
     results: dict[str, dict[str, Any]],
     agent_changes: dict[str, dict[str, PlannedChange]],
 ) -> None:
-    no_write_states = {"manual_required", "error"}
+    no_write_states = {"manual_required", "error", "disabled_by_owner"}
     if any(results[agent]["reconcile"] == "error" for agent in selected):
         for agent in selected:
             if results[agent]["reconcile"] in {"created", "upgraded", "merged", "already_configured"}:
@@ -623,18 +726,11 @@ def isolate_shared_asset_changes(
 
 
 def rollback_transaction(target_root: Path, transaction_id: str) -> dict[str, Any]:
-    transaction_root, _ = transaction_paths(target_root)
-    path = transaction_root / f"{transaction_id}.json"
-    if not path.is_file():
-        raise RuntimeError(f"transaction manifest not found: {transaction_id}")
-    return rollback_manifest(path)
+    return rollback_manifest(recovery_transaction_path(target_root, transaction_id))
 
 
 def recover_interrupted(target_root: Path) -> dict[str, Any]:
-    _, active = transaction_paths(target_root)
-    if not active.is_file():
-        raise RuntimeError("no active agent-lock bundle transaction")
-    return rollback_manifest(active)
+    return rollback_manifest(recovery_transaction_path(target_root, None))
 
 
 def reconcile_agent_lock_bundle(
@@ -791,10 +887,27 @@ def reconcile_agent_lock_bundle(
             configured=config_state == "already_configured",
             bundle_version_before=version_before if config_state == "upgraded" else (BUNDLE_VERSION if config_state == "already_configured" else None),
             bundle_version_after=BUNDLE_VERSION,
-            configured_components=["session_capture", "edit_guard", "claim_session_bridge" if agent == "codex" else "claim_session_environment"],
+            configured_components=["session_capture", "edit_guard", "claim_session_bridge"],
             asset_compatibility="compatible",
         )
         agent_changes[agent] = candidate
+
+    # Unchanged settings do not imply unchanged code (Codex v4/v5 groups match).
+    # Protect unselected consumers whenever their shared assets would change;
+    # config-only updates and no-change reruns remain possible.
+    for other in (agent for agent in AGENTS if agent not in selected):
+        if not unselected_consumer_possible(target_root, other):
+            continue
+        protected = {path.as_posix() for path in AGENT_ASSETS[other]}
+        for agent in list(agent_changes):
+            if protected.intersection(agent_changes[agent]):
+                results[agent].update(
+                    reconcile="manual_required", configured=False,
+                    bundle_version_after=None, configured_components=[],
+                    asset_compatibility="not_applied",
+                    reason=f"shared asset changes may affect unselected consumer: {other}; stop affected agents and inspect their effective hooks before selecting agents",
+                )
+                agent_changes.pop(agent)
 
     isolate_shared_asset_changes(selected, results, agent_changes)
 

@@ -1,0 +1,6 @@
+{
+  "distribution": "shared-agent-workspace",
+  "manifest_schema_version": 1,
+  "release_version": "0.1.1",
+  "validation_contract_version": 1
+}

@@ -26,11 +26,13 @@ Codex と Claude Code の AI agent 協調コーディング用テンプレート
 3. 問題なければ適用する: `python3 .agents/skills/bootstrap-agent-repo/scripts/bootstrap.py --target . --yes`
 4. 既存ファイルを更新する場合だけ、root `README.md` が対象に含まれないことを dry-run で確認してから `--force --backup` を追加する
 5. テンプレート保守時は `--check-root-sync` で root と `assets/templates/` の同期を確認する
-6. `references/POST_BOOTSTRAP_CHECKLIST.md` に従い、repo 固有コンテキストは `docs/agent/PROJECT_CONTEXT.md` に集約する
-7. Bootstrap 後に `docs/agent/PROJECT_CONTEXT.md` と `docs/agent/OWNERSHIP.md` を確認する
-8. Multi-agent work の前に placeholder agent roles を割り当てるか置き換える
-9. Parallel coding の前に `docs/agent/COORDINATION_GATE.md` と `docs/agent/HANDOFF_PROTOCOL.md` を確認する
-10. root files と `assets/templates/` を同期した状態に保つ
+6. `distribution_state` report で candidate release、installed status、relation、partial reason を確認する
+7. 完全適用後に `python3 .agents/skills/bootstrap-agent-repo/scripts/self_check.py --target .` を実行し、管理対象の検証結果と adopter-owned test の注意情報を別々に確認する
+8. `references/POST_BOOTSTRAP_CHECKLIST.md` に従い、repo 固有コンテキストは `docs/agent/PROJECT_CONTEXT.md` に集約する
+9. Bootstrap 後に `docs/agent/PROJECT_CONTEXT.md` と `docs/agent/OWNERSHIP.md` を確認する
+10. Multi-agent work の前に placeholder agent roles を割り当てるか置き換える
+11. Parallel coding の前に `docs/agent/COORDINATION_GATE.md` と `docs/agent/HANDOFF_PROTOCOL.md` を確認する
+12. root files と `assets/templates/` を同期した状態に保つ
 
 ## Notes
 
@@ -39,6 +41,10 @@ Codex と Claude Code の AI agent 協調コーディング用テンプレート
 - source tree 内の symlink はコピーせず拒否する
 - `assets/templates/` が展開されるテンプレート本文
 - この skill 自体は `.agents/skills/bootstrap-agent-repo/` に自己インストールされる
+- `distribution.json` が workspace release の正本であり、Git commit ID や component version は update 判定に使わない
+- `self_check.py` は target に書き込まず、adopter-owned test を実行・削除・上書きしない。test 名の一致は手動比較を促す注意情報であり、管理対象の合否とは別に扱う
+- 完全適用だけが tracked/shared の `.agents/shared-agent-workspace-install.json` に `complete` と記録される
+- mutating partial apply や実際に処理する rollback/recovery は既存の `complete` claim を `partial` / `invalidated` に更新する。完了済み transaction の再 rollback は installed state を書き換えず、読める prior release metadata は actual invalidation に引き継ぐ。既存 state が解釈不能なら上書きせず fail closed を維持する
 - Codex / Claude Code 固有設定は薄い adapter として扱う
 - 危険な設定や個人設定は `.example` または `templates/nonshared/` に置く
 - Coordination rules は `docs/agent/OWNERSHIP.md`, `docs/agent/AGENT_ROLES.md`, `docs/agent/HANDOFF_PROTOCOL.md`, `docs/agent/COORDINATION_GATE.md` を正とする
